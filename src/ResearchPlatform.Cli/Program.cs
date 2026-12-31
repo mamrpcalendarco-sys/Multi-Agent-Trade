@@ -162,7 +162,7 @@ public static class Program
 
     private static async Task<int> RunMigrateAsync(Dictionary<string, string?> opts)
     {
-        var dbPath = RequireOption(opts, "db");
+        var dbPath = ResolveDbPath(opts);
         var ctx = await CreateContextAsync(dbPath, forceStubLlm: true).ConfigureAwait(false);
         await using var conn = await ctx.ConnectionFactory.CreateOpenConnectionAsync().ConfigureAwait(false);
         await using var cmd = conn.CreateCommand();
@@ -174,7 +174,7 @@ public static class Program
 
     private static async Task<int> RunImportBarsAsync(Dictionary<string, string?> opts)
     {
-        var dbPath = RequireOption(opts, "db");
+        var dbPath = ResolveDbPath(opts);
         var csvPath = RequireOption(opts, "csv");
         var ctx = await CreateContextAsync(dbPath, forceStubLlm: true).ConfigureAwait(false);
         var bars = await new CsvMarketDataProvider(csvPath).ReadBarsAsync().ConfigureAwait(false);
@@ -185,7 +185,7 @@ public static class Program
 
     private static async Task<int> RunImportNewsAsync(Dictionary<string, string?> opts)
     {
-        var dbPath = RequireOption(opts, "db");
+        var dbPath = ResolveDbPath(opts);
         var csvPath = RequireOption(opts, "csv");
         var ctx = await CreateContextAsync(dbPath, forceStubLlm: true).ConfigureAwait(false);
         var items = await new CsvNewsDataProvider(csvPath).ReadNewsAsync().ConfigureAwait(false);
@@ -196,7 +196,7 @@ public static class Program
 
     private static async Task<int> RunBacktestAsync(Dictionary<string, string?> opts)
     {
-        var dbPath = RequireOption(opts, "db");
+        var dbPath = ResolveDbPath(opts);
         var arm = TradingUniverse.ParseArmCode(RequireOption(opts, "arm"));
         var from = ParseDate(RequireOption(opts, "from"), "--from");
         var to = ParseDate(RequireOption(opts, "to"), "--to");
@@ -213,7 +213,7 @@ public static class Program
 
     private static async Task<int> RunCompareAsync(Dictionary<string, string?> opts)
     {
-        var dbPath = RequireOption(opts, "db");
+        var dbPath = ResolveDbPath(opts);
         var from = ParseDate(RequireOption(opts, "from"), "--from");
         var to = ParseDate(RequireOption(opts, "to"), "--to");
         var includeA2 = opts.ContainsKey("include-a2");
@@ -232,7 +232,7 @@ public static class Program
 
     private static async Task<int> RunForwardRunAsync(Dictionary<string, string?> opts)
     {
-        var dbPath = RequireOption(opts, "db");
+        var dbPath = ResolveDbPath(opts);
         var asOfUtc = UtcTimestamp.ParseExplicitOffsetUtc(RequireOption(opts, "as-of"));
         var arm = opts.TryGetValue("arm", out var aRaw) && !string.IsNullOrWhiteSpace(aRaw)
             ? TradingUniverse.ParseArmCode(aRaw)
@@ -246,8 +246,15 @@ public static class Program
         var executeOrders = !opts.ContainsKey("dry-run");
         var weeklyOnly = opts.ContainsKey("weekly-only");
         var forceStub = opts.ContainsKey("stub-llm");
+        var armUsesLlm = arm == ExperimentArm.A3TradingAgentsOnly || arm == ExperimentArm.A4QuantPlusLlm;
+        var requireLiveLlm = !forceStub && (armUsesLlm || IsTruthyEnv("LLM_REQUIRE_LIVE"));
 
-        var ctx = await CreateContextAsync(dbPath, forceStub).ConfigureAwait(false);
+        if (requireLiveLlm)
+        {
+            ValidateLiveLlmEnvironment();
+        }
+
+        var ctx = await CreateContextAsync(dbPath, forceStub, requireLiveLlm).ConfigureAwait(false);
         var runner = new DailyForwardRunner(
             ctx.DataRepo,
             ctx.DecisionLogService,
@@ -274,7 +281,7 @@ public static class Program
 
     private static async Task<int> RunPortfolioAsync(Dictionary<string, string?> opts)
     {
-        var dbPath = RequireOption(opts, "db");
+        var dbPath = ResolveDbPath(opts);
         var accountId = opts.TryGetValue("account", out var acc) && !string.IsNullOrWhiteSpace(acc)
             ? acc.Trim()
             : ExecutionEngine.DefaultAccountId;
@@ -310,7 +317,7 @@ public static class Program
 
     private static async Task<int> RunDecisionLogAsync(Dictionary<string, string?> opts)
     {
-        var dbPath = RequireOption(opts, "db");
+        var dbPath = ResolveDbPath(opts);
         var limit = opts.TryGetValue("limit", out var lRaw) && !string.IsNullOrWhiteSpace(lRaw)
             ? Math.Clamp(int.Parse(lRaw, CultureInfo.InvariantCulture), 1, 200)
             : 20;
@@ -341,7 +348,7 @@ public static class Program
 
     private static async Task<int> RunKillSwitchCommandAsync(string action, Dictionary<string, string?> opts)
     {
-        var dbPath = RequireOption(opts, "db");
+        var dbPath = ResolveDbPath(opts);
         var ctx = await CreateContextAsync(dbPath, forceStubLlm: true).ConfigureAwait(false);
 
         switch (action)
@@ -377,7 +384,7 @@ public static class Program
         }
     }
 
-    private static async Task<AppContextBundle> CreateContextAsync(string dbPath, bool forceStubLlm)
+    private static async Task<AppContextBundle> CreateContextAsync(string dbPath, bool forceStubLlm, bool requireLiveLlm = false)
     {
         var fullPath = Path.GetFullPath(dbPath);
         var dir = Path.GetDirectoryName(fullPath);
@@ -405,7 +412,7 @@ public static class Program
         var decisionLogService = new DecisionLogService(dataRepo, decisionLogRepo);
         var executionEngine = new ExecutionEngine(killSwitchRepo, riskLogRepo, orderRepo, portfolioRepo, broker);
         var budgetGuard = new LlmBudgetGuard(llmCostRepo);
-        var llmAdapter = new PythonTradingAgentsAdapter(forceStub: forceStubLlm);
+        var llmAdapter = new PythonTradingAgentsAdapter(forceStub: forceStubLlm, requireLive: requireLiveLlm);
         var llmService = new LlmAssessmentService(llmAdapter, llmCostRepo, budgetGuard);
         var xgBoost = new PythonXgBoostSignalGenerator();
         var backtestEngine = new BacktestEngine(
@@ -446,6 +453,122 @@ public static class Program
         }
 
         return dict;
+    }
+
+    private static string ResolveDbPath(Dictionary<string, string?> opts)
+    {
+        if (opts.TryGetValue("db", out var value) && !string.IsNullOrWhiteSpace(value))
+        {
+            return value.Trim();
+        }
+
+        var envDb = Environment.GetEnvironmentVariable("RESEARCH_DB_PATH");
+        if (!string.IsNullOrWhiteSpace(envDb))
+        {
+            return envDb.Trim();
+        }
+
+        throw new ArgumentException("Missing required option '--db' (or environment variable RESEARCH_DB_PATH).");
+    }
+
+    private static bool IsTruthyEnv(string name)
+    {
+        var raw = (Environment.GetEnvironmentVariable(name) ?? string.Empty).Trim().ToLowerInvariant();
+        return raw is "1" or "true" or "yes" or "on";
+    }
+
+    private static void ValidateLiveLlmEnvironment()
+    {
+        var provider = (Environment.GetEnvironmentVariable("LLM_PROVIDER") ?? PythonTradingAgentsAdapter.DefaultProvider)
+            .Trim()
+            .ToLowerInvariant()
+            .Replace("-", "_", StringComparison.Ordinal);
+        if (string.IsNullOrEmpty(provider))
+        {
+            provider = PythonTradingAgentsAdapter.DefaultProvider;
+        }
+
+        var baseUrl = (Environment.GetEnvironmentVariable("LLM_BASE_URL") ?? string.Empty).Trim();
+        var model = (Environment.GetEnvironmentVariable("LLM_MODEL") ?? string.Empty).Trim();
+        var apiKey = (Environment.GetEnvironmentVariable("LLM_API_KEY") ?? string.Empty).Trim();
+        var rawInPrice = (Environment.GetEnvironmentVariable("LLM_INPUT_USD_PER_1M") ?? string.Empty).Trim();
+        var rawOutPrice = (Environment.GetEnvironmentVariable("LLM_OUTPUT_USD_PER_1M") ?? string.Empty).Trim();
+
+        var missing = new List<string>();
+        var isLocal = false;
+
+        if (provider == "openai_compatible")
+        {
+            if (string.IsNullOrEmpty(baseUrl))
+            {
+                missing.Add("LLM_BASE_URL");
+            }
+            else if (!Uri.TryCreate(baseUrl, UriKind.Absolute, out var uri)
+                     || (uri.Scheme is not ("http" or "https"))
+                     || string.IsNullOrWhiteSpace(uri.Host))
+            {
+                throw new InvalidOperationException("Invalid LLM_BASE_URL: must be an http:// or https:// URL with a non-empty hostname.");
+            }
+            else
+            {
+                var host = uri.Host.Trim().ToLowerInvariant();
+                isLocal = host is "localhost" or "localhost.localdomain" or "127.0.0.1" or "::1" or "0.0.0.0"
+                    || host.EndsWith(".localhost", StringComparison.Ordinal);
+            }
+
+            if (!isLocal && string.IsNullOrEmpty(apiKey))
+            {
+                missing.Add("LLM_API_KEY");
+            }
+        }
+        else
+        {
+            var nativeKeyEnv = provider switch
+            {
+                "openai" => "OPENAI_API_KEY",
+                "anthropic" => "ANTHROPIC_API_KEY",
+                "google" => "GOOGLE_API_KEY",
+                _ => null
+            };
+            var nativeKey = nativeKeyEnv is not null ? (Environment.GetEnvironmentVariable(nativeKeyEnv) ?? string.Empty).Trim() : string.Empty;
+            if (string.IsNullOrEmpty(apiKey) && string.IsNullOrEmpty(nativeKey))
+            {
+                missing.Add(nativeKeyEnv is not null ? $"LLM_API_KEY (or {nativeKeyEnv})" : "LLM_API_KEY");
+            }
+        }
+
+        if (string.IsNullOrEmpty(model))
+        {
+            missing.Add("LLM_MODEL");
+        }
+
+        if (!isLocal)
+        {
+            if (string.IsNullOrEmpty(rawInPrice))
+            {
+                missing.Add("LLM_INPUT_USD_PER_1M");
+            }
+            else if (!decimal.TryParse(rawInPrice, NumberStyles.Float, CultureInfo.InvariantCulture, out var inP) || inP < 0m)
+            {
+                throw new InvalidOperationException("Invalid LLM_INPUT_USD_PER_1M: must be a non-negative number.");
+            }
+
+            if (string.IsNullOrEmpty(rawOutPrice))
+            {
+                missing.Add("LLM_OUTPUT_USD_PER_1M");
+            }
+            else if (!decimal.TryParse(rawOutPrice, NumberStyles.Float, CultureInfo.InvariantCulture, out var outP) || outP < 0m)
+            {
+                throw new InvalidOperationException("Invalid LLM_OUTPUT_USD_PER_1M: must be a non-negative number.");
+            }
+        }
+
+        if (missing.Count > 0)
+        {
+            throw new InvalidOperationException(
+                $"Live LLM mode required (no silent stub fallback). Missing required environment variable(s): {string.Join(", ", missing)}. " +
+                "Pass --stub-llm only for offline tests.");
+        }
     }
 
     private static string RequireOption(Dictionary<string, string?> opts, string name)

@@ -296,7 +296,7 @@ public sealed class DailyForwardRunner
                 targetWeight = 0m;
                 reason = $"stop_loss_2xatr_triggered:close={latestBar.Close}<=stop={pos!.StopPrice!.Value}";
             }
-            else if (options.WeeklyRebalanceOnly && expectedDate.DayOfWeek != DayOfWeek.Friday)
+            else if (options.WeeklyRebalanceOnly && !UsMarketCalendar.IsLastTradingDayOfWeek(expectedDate))
             {
                 targetWeight = curW;
                 reason = "weekly_rebalance_only_hold";

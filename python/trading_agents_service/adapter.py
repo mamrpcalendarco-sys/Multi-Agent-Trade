@@ -571,6 +571,14 @@ def _build_error_assessment(
     }
 
 
+def is_live_required(payload: dict[str, Any] | None = None) -> bool:
+    """Returns True when silent fallback to stub mode is forbidden."""
+    if payload and bool(payload.get("require_live", False)):
+        return True
+    raw = (os.environ.get("LLM_REQUIRE_LIVE") or "").strip().lower()
+    return raw in ("1", "true", "yes", "on")
+
+
 def _validate_live_env(
     provider: str,
     model: str | None,
@@ -613,13 +621,14 @@ def assess(payload: dict[str, Any]) -> dict[str, Any]:
 
     provider, model, api_key, base_url = resolve_llm_config()
 
-    # Stub mode ONLY when explicitly forced or when nothing is configured for the chosen provider.
+    # Stub mode ONLY when explicitly forced, or when live mode is not required and nothing is configured.
     if force_stub:
         return build_stub_assessment(run_id, symbol, as_of, news_items)
-    if provider == "openai_compatible" and not base_url and not api_key:
-        return build_stub_assessment(run_id, symbol, as_of, news_items)
-    if provider != "openai_compatible" and not api_key and not base_url:
-        return build_stub_assessment(run_id, symbol, as_of, news_items)
+    if not is_live_required(payload):
+        if provider == "openai_compatible" and not base_url and not api_key:
+            return build_stub_assessment(run_id, symbol, as_of, news_items)
+        if provider != "openai_compatible" and not api_key and not base_url:
+            return build_stub_assessment(run_id, symbol, as_of, news_items)
 
     secrets_to_redact = collect_env_secrets()
     if api_key and api_key not in secrets_to_redact:

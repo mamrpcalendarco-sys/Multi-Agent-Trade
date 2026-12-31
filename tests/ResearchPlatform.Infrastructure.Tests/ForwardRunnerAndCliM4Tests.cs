@@ -309,6 +309,156 @@ public sealed class ForwardRunnerAndCliM4Tests
         }
     }
 
+    [Fact]
+    public async Task DailyForwardRunner_WeeklyOnly_RebalancesOnHolyThursdayBeforeGoodFriday()
+    {
+        using var db = new TempSqliteDatabase();
+        await db.InitializeAsync();
+
+        // Build 150 weekdays ending on Holy Thursday 2026-04-02 (Good Friday is 2026-04-03).
+        var targetDates = new List<DateOnly>();
+        var cursor = new DateOnly(2026, 4, 2);
+        while (targetDates.Count < 150)
+        {
+            if (cursor.DayOfWeek is not DayOfWeek.Saturday and not DayOfWeek.Sunday)
+            {
+                targetDates.Add(cursor);
+            }
+            cursor = cursor.AddDays(-1);
+        }
+        targetDates.Reverse();
+
+        var bars = new List<MarketBar>();
+        foreach (var sym in TradingUniverse.Symbols)
+        {
+            decimal price = 100m;
+            foreach (var d in targetDates)
+            {
+                var avail = new DateTimeOffset(d.ToDateTime(new TimeOnly(21, 0)), TimeSpan.Zero);
+                bars.Add(new MarketBar(sym, d, price, price + 1m, price - 0.5m, price + 0.5m, 1_000_000, price + 0.5m, avail, "synthetic_test_only"));
+                price += 0.5m;
+            }
+        }
+        await db.DataRepository.IngestMarketBarsAsync(bars);
+
+        var (runner, _) = BuildRunner(db, new FixedStubLlmProvider("SUPPORT"));
+        var holyThursday = new DateOnly(2026, 4, 2);
+        var reportThursday = await runner.RunDailyCycleAsync(new DailyForwardRunOptions(
+            AsOfUtc: new DateTimeOffset(holyThursday.ToDateTime(new TimeOnly(23, 30)), TimeSpan.Zero),
+            Arm: ExperimentArm.A1Momentum,
+            ExpectedTradingDate: holyThursday,
+            ExecuteOrders: true,
+            WeeklyRebalanceOnly: true));
+
+        // Must rebalance on Holy Thursday 2026-04-02 instead of skipping for non-Friday!
+        Assert.NotEmpty(reportThursday.Intents);
+        Assert.Contains(reportThursday.Intents, i => i.Approved && i.OrderStatus == OrderStatus.Filled);
+
+        // Add normal week through Thursday 2026-04-09 (Friday 2026-04-10 is open) -> must HOLD (no rebalance).
+        var extraDates = new[] { new DateOnly(2026, 4, 6), new DateOnly(2026, 4, 7), new DateOnly(2026, 4, 8), new DateOnly(2026, 4, 9) };
+        var extraBars = new List<MarketBar>();
+        foreach (var sym in TradingUniverse.Symbols)
+        {
+            decimal price = 175.5m;
+            foreach (var d in extraDates)
+            {
+                var avail = new DateTimeOffset(d.ToDateTime(new TimeOnly(21, 0)), TimeSpan.Zero);
+                extraBars.Add(new MarketBar(sym, d, price, price + 1m, price - 0.5m, price + 0.5m, 1_000_000, price + 0.5m, avail, "synthetic_test_only"));
+                price += 0.5m;
+            }
+        }
+        await db.DataRepository.IngestMarketBarsAsync(extraBars);
+
+        var regularThursday = new DateOnly(2026, 4, 9);
+        var reportRegularThursday = await runner.RunDailyCycleAsync(new DailyForwardRunOptions(
+            AsOfUtc: new DateTimeOffset(regularThursday.ToDateTime(new TimeOnly(23, 30)), TimeSpan.Zero),
+            Arm: ExperimentArm.A1Momentum,
+            ExpectedTradingDate: regularThursday,
+            ExecuteOrders: true,
+            WeeklyRebalanceOnly: true));
+
+        Assert.Empty(reportRegularThursday.Intents);
+    }
+
+    [Fact]
+    public async Task OperatorCli_ForwardRun_A4WithoutStubLlmAndMissingEnv_FailsLoudlyWithoutSilentStub()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"mat_cli_liveguard_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var dbPath = Path.Combine(tempDir, "test.db");
+
+        try
+        {
+            var cliDll = typeof(ResearchPlatform.Cli.Program).Assembly.Location;
+            var (code, _, stderr) = await RunCliAsync(
+                cliDll,
+                "forward-run",
+                "--db", dbPath,
+                "--as-of", "2026-04-02T23:30:00Z",
+                "--arm", "A4",
+                "--quant-arm", "A1",
+                "--dry-run");
+
+            Assert.Equal(1, code);
+            Assert.Contains("no silent stub fallback", stderr, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("LLM_BASE_URL", stderr, StringComparison.Ordinal);
+            Assert.Contains("LLM_MODEL", stderr, StringComparison.Ordinal);
+            Assert.False(File.Exists(dbPath)); // Failed loudly BEFORE creating/writing DB
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task OperatorCli_UsesResearchDbPathEnvVar_WhenDbOptionOmitted()
+    {
+        var tempDir = Path.Combine(Path.GetTempPath(), $"mat_cli_envdb_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(tempDir);
+        var dbPath = Path.Combine(tempDir, "railway_env.db");
+
+        try
+        {
+            var cliDll = typeof(ResearchPlatform.Cli.Program).Assembly.Location;
+            var psi = new ProcessStartInfo
+            {
+                FileName = "dotnet",
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false,
+                CreateNoWindow = true
+            };
+            psi.ArgumentList.Add(cliDll);
+            psi.ArgumentList.Add("migrate");
+            psi.Environment["RESEARCH_DB_PATH"] = dbPath;
+
+            using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start CLI process.");
+            var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+            var stderrTask = proc.StandardError.ReadToEndAsync();
+            await proc.WaitForExitAsync();
+            var stdout = await stdoutTask;
+            var stderr = await stderrTask;
+
+            Assert.True(proc.ExitCode == 0, $"CLI failed: {stderr}");
+            Assert.Contains(dbPath, stdout, StringComparison.Ordinal);
+            Assert.Contains("\"schema_version\": 6", stdout, StringComparison.Ordinal);
+            Assert.True(File.Exists(dbPath));
+        }
+        finally
+        {
+            SqliteConnection.ClearAllPools();
+            if (Directory.Exists(tempDir))
+            {
+                Directory.Delete(tempDir, recursive: true);
+            }
+        }
+    }
+
     private static (DailyForwardRunner Runner, RunnerDeps Deps) BuildRunner(TempSqliteDatabase db, ILlmAssessmentProvider llmProvider)
     {
         var riskLogRepo = new SqliteRiskLogRepository(db.ConnectionFactory);

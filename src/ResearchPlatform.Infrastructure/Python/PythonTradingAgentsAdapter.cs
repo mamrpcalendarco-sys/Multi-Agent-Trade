@@ -24,6 +24,7 @@ public sealed class PythonTradingAgentsAdapter : ILlmAssessmentProvider
     private readonly string _scriptPath;
     private readonly TimeSpan _timeout;
     private readonly bool _forceStub;
+    private readonly bool _requireLive;
     private readonly IReadOnlyDictionary<string, string?>? _environmentOverrides;
 
     public PythonTradingAgentsAdapter(
@@ -31,13 +32,15 @@ public sealed class PythonTradingAgentsAdapter : ILlmAssessmentProvider
         string? scriptPath = null,
         TimeSpan? timeout = null,
         bool forceStub = false,
-        IReadOnlyDictionary<string, string?>? environmentOverrides = null)
+        IReadOnlyDictionary<string, string?>? environmentOverrides = null,
+        bool requireLive = false)
     {
         var repoRoot = PythonXgBoostSignalGenerator.FindRepoRoot();
         _pythonExecutable = pythonExecutable ?? Path.Combine(repoRoot, "python", ".venv", "bin", "python");
         _scriptPath = scriptPath ?? Path.Combine(repoRoot, "python", "trading_agents_service", "cli.py");
         _timeout = timeout ?? TimeSpan.FromMinutes(2);
         _forceStub = forceStub;
+        _requireLive = requireLive;
         _environmentOverrides = environmentOverrides;
     }
 
@@ -66,6 +69,7 @@ public sealed class PythonTradingAgentsAdapter : ILlmAssessmentProvider
             as_of = asOfText,
             trade_date = normalizedAsOf.UtcDateTime.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture),
             force_stub = _forceStub,
+            require_live = _requireLive,
             news_items = newsItemsAsOf.Select(n => new
             {
                 id = n.Id,

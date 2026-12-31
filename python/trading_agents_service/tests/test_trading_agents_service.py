@@ -564,3 +564,43 @@ def test_smoke_test_passes_compatible_server_and_fails_incompatible_server(monke
         assert report_bad["tool_calling_ok"] is False
         assert report_bad["structured_output_ok"] is False
         assert len(report_bad["errors"]) >= 2
+
+
+def test_require_live_fails_loudly_without_silent_stub_fallback(monkeypatch) -> None:
+    _clear_llm_env(monkeypatch)
+
+    # 1. Payload flag require_live=True forbids silent stub fallback.
+    res_flag = assess({
+        "run_id": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+        "symbol": "SPY",
+        "as_of": "2026-04-02T23:30:00Z",
+        "news_items": [],
+        "require_live": True,
+    })
+    assert res_flag["is_stub"] is False
+    assert res_flag["status"] == "INVALID"
+    assert res_flag["cost_usd"] == 0.0
+    assert any("LLM_BASE_URL" in r for r in res_flag["reasons"])
+
+    # 2. Environment variable LLM_REQUIRE_LIVE=1 also forbids silent stub fallback.
+    monkeypatch.setenv("LLM_REQUIRE_LIVE", "1")
+    res_env = assess({
+        "run_id": "bbbbbbbb-bbbb-bbbb-bbbb-bbbbbbbbbbbb",
+        "symbol": "TLT",
+        "as_of": "2026-04-02T23:30:00Z",
+        "news_items": [],
+    })
+    assert res_env["is_stub"] is False
+    assert res_env["status"] == "INVALID"
+    assert res_env["cost_usd"] == 0.0
+
+    # 3. Explicit force_stub=True still works for offline tests.
+    res_stub = assess({
+        "run_id": "cccccccc-cccc-cccc-cccc-cccccccccccc",
+        "symbol": "GLD",
+        "as_of": "2026-04-02T23:30:00Z",
+        "news_items": [],
+        "force_stub": True,
+    })
+    assert res_stub["is_stub"] is True
+    assert res_stub["status"] == "OK"
