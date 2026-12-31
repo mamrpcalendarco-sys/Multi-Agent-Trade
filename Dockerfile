@@ -37,6 +37,7 @@ RUN apt-get update \
         python3 \
         python3-pip \
         python3-venv \
+        tzdata \
     && rm -rf /var/lib/apt/lists/*
 
 # Install pinned Python dependencies into /app/python/.venv (matches .NET bridge lookup).
@@ -48,12 +49,13 @@ RUN python3 -m venv /app/python/.venv \
     && /app/python/.venv/bin/pip install --no-cache-dir -r python/trading_agents_service/requirements.txt \
     && /app/python/.venv/bin/pip install --no-cache-dir -r python/xgboost_service/requirements.txt
 
-# Copy Python service scripts and sample CSV fixtures.
+# Copy Python service scripts, forward-run entrypoint script, and sample CSV fixtures.
 COPY python/xgboost_service/*.py python/xgboost_service/
 COPY python/trading_agents_service/*.py python/trading_agents_service/
 COPY python/ingestion_service/*.py python/ingestion_service/
 COPY scripts/ scripts/
 COPY fixtures/ fixtures/
+RUN chmod +x /app/scripts/daily_forward_cycle.sh
 
 # Copy published .NET CLI and stdio MCP server binaries.
 COPY --from=dotnet-build /out/cli /app/cli

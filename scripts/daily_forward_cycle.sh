@@ -88,12 +88,21 @@ NEWS_CSV="${TMP_DIR}/daily_news.csv"
 
 mkdir -p "$(dirname "${RESEARCH_DB_PATH}")"
 
-# Choose pre-built CLI dll when available (e.g. Docker/Railway image), otherwise dotnet run --no-build.
+# Choose published CLI DLL (never fall back to 'dotnet run' when RESEARCH_CLI_DLL is set or no SDK exists).
 run_cli() {
-  if [[ -n "${RESEARCH_CLI_DLL:-}" && -f "${RESEARCH_CLI_DLL}" ]]; then
+  if [[ -n "${RESEARCH_CLI_DLL:-}" ]]; then
+    if [[ ! -f "${RESEARCH_CLI_DLL}" ]]; then
+      echo "ERROR: RESEARCH_CLI_DLL is set to '${RESEARCH_CLI_DLL}', but that file does not exist." >&2
+      exit 1
+    fi
     dotnet "${RESEARCH_CLI_DLL}" "$@"
-  else
+  elif [[ -f "${REPO_ROOT}/cli/ResearchPlatform.Cli.dll" ]]; then
+    dotnet "${REPO_ROOT}/cli/ResearchPlatform.Cli.dll" "$@"
+  elif [[ -f "${CLI_PROJECT}" ]] && dotnet --list-sdks 2>/dev/null | grep -q .; then
     dotnet run --no-build --project "${CLI_PROJECT}" -- "$@"
+  else
+    echo "ERROR: ResearchPlatform.Cli.dll not found and no .NET SDK is available for 'dotnet run'. Set RESEARCH_CLI_DLL to the published CLI DLL path (e.g. /app/cli/ResearchPlatform.Cli.dll)." >&2
+    exit 1
   fi
 }
 
