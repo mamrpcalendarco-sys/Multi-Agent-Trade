@@ -142,14 +142,15 @@ public sealed class DecisionLogServiceTests
         var signal = CreateSignal(run.RunId);
         await service.RecordSignalAsync(signal);
 
-        // Add another record to the repo after the run; reconstruction must request ONLY manifest keys.
+        // Add another record to the repo after the run; reconstruction must query strictly by watermark & scope.
         dataRepo.BarsToReturn = [bar, extraBar];
 
         var reconstructed = await service.ReconstructDecisionAsync(run.RunId);
 
         Assert.True(reconstructed.IsHashMatch);
         Assert.Equal(originalSnapshot.SnapshotHash, reconstructed.Snapshot.SnapshotHash);
-        Assert.Equal([MarketBarKey.From(bar)], dataRepo.LastRequestedBarKeys);
+        Assert.Equal(AsOfUtc, dataRepo.LastWatermarkAsOfUtc);
+        Assert.Equal(["AAPL"], dataRepo.LastWatermarkSymbols);
         Assert.Equal([NewsItemKey.From(news)], dataRepo.LastRequestedNewsKeys);
         Assert.Single(reconstructed.Snapshot.MarketBars);
         Assert.Equal("AAPL", reconstructed.Snapshot.MarketBars[0].Symbol);

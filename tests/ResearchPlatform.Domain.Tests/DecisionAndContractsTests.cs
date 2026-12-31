@@ -15,8 +15,7 @@ public sealed class DecisionAndContractsTests
     public void DecisionRun_ValidatesAndNormalizesFields()
     {
         var runId = Guid.NewGuid();
-        var barEntry = new MarketBarManifestEntry("aapl", new DateOnly(2026, 1, 5), " src ", AsOfUtc.AddHours(-1), ValidHash);
-        var manifest = new SnapshotManifest([barEntry], []);
+        var manifest = new SnapshotManifest(AsOfUtc, AsOfUtc.AddMinutes(-1), 1, ValidHash, [], ["aapl"]);
         var run = new DecisionRun(
             runId,
             new DateTimeOffset(2026, 1, 6, 17, 0, 0, TimeSpan.FromHours(-5)),
@@ -59,13 +58,19 @@ public sealed class DecisionAndContractsTests
             new DecisionRun(Guid.NewGuid(), AsOfUtc, "v1", "c1", "{}", ValidHash, null!, AsOfUtc));
 
         var futureBarManifest = new SnapshotManifest(
-            [new MarketBarManifestEntry("SPY", new DateOnly(2026, 1, 6), "src", AsOfUtc.AddTicks(1), ValidHash)],
+            AsOfUtc.AddTicks(1),
+            null,
+            1,
+            ValidHash,
             []);
         Assert.Throws<PointInTimeViolationException>(() =>
             new DecisionRun(Guid.NewGuid(), AsOfUtc, "v1", "c1", "{}", ValidHash, futureBarManifest, AsOfUtc));
 
         var futureNewsManifest = new SnapshotManifest(
-            [],
+            AsOfUtc,
+            null,
+            0,
+            ValidHash,
             [new NewsItemManifestEntry("news-1", AsOfUtc.AddTicks(1), ValidHash)]);
         Assert.Throws<PointInTimeViolationException>(() =>
             new DecisionRun(Guid.NewGuid(), AsOfUtc, "v1", "c1", "{}", ValidHash, futureNewsManifest, AsOfUtc));

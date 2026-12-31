@@ -185,6 +185,12 @@ public sealed class DecisionLogIntegrationTests
         Assert.Equal(originalSnapshot.SnapshotHash, reconstructed.Snapshot.SnapshotHash);
         Assert.Equal(run.InputSnapshotHash, reconstructed.Snapshot.SnapshotHash);
         Assert.Equal(run.InputSnapshotManifestJson, reconstructed.Snapshot.Manifest.ToCanonicalJson());
+        Assert.DoesNotContain("\"market_bars\"", run.InputSnapshotManifestJson, StringComparison.Ordinal);
+        Assert.Contains("\"max_bar_ingested_at\"", run.InputSnapshotManifestJson, StringComparison.Ordinal);
+        Assert.Contains("\"bar_count\":1", run.InputSnapshotManifestJson, StringComparison.Ordinal);
+        Assert.Contains("\"manifest_sha256\"", run.InputSnapshotManifestJson, StringComparison.Ordinal);
+        Assert.Equal(tIngest1, run.InputSnapshotManifest.MaxBarIngestedAtUtc);
+        Assert.Equal(1, run.InputSnapshotManifest.BarCount);
 
         var reconstructedBar = Assert.Single(reconstructed.Snapshot.MarketBars);
         Assert.Equal("SPY", reconstructedBar.Symbol);

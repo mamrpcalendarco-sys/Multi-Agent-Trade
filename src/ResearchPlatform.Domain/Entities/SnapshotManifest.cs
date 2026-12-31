@@ -67,63 +67,6 @@ public sealed record NewsItemKey
 }
 
 /// <summary>
-/// Manifest entry pinning a specific <see cref="MarketBar"/> revision key and content hash.
-/// </summary>
-public sealed record MarketBarManifestEntry
-{
-    public string Symbol { get; }
-    public DateOnly Date { get; }
-    public string Source { get; }
-    public DateTimeOffset AvailableAtUtc { get; }
-    public string ContentHash { get; }
-
-    public MarketBarManifestEntry(
-        string symbol,
-        DateOnly date,
-        string source,
-        DateTimeOffset availableAtUtc,
-        string contentHash)
-    {
-        if (string.IsNullOrWhiteSpace(symbol))
-        {
-            throw new ArgumentException("Symbol cannot be null, empty, or whitespace.", nameof(symbol));
-        }
-
-        if (string.IsNullOrWhiteSpace(source))
-        {
-            throw new ArgumentException("Source cannot be null, empty, or whitespace.", nameof(source));
-        }
-
-        if (string.IsNullOrWhiteSpace(contentHash))
-        {
-            throw new ArgumentException("ContentHash cannot be null, empty, or whitespace.", nameof(contentHash));
-        }
-
-        var normalizedHash = contentHash.Trim();
-        if (!Common.ContentHash.IsValidSha256Hex(normalizedHash))
-        {
-            throw new ArgumentException(
-                $"ContentHash must be a {Common.ContentHash.Sha256HexLength}-character lowercase hex SHA-256 digest.",
-                nameof(contentHash));
-        }
-
-        Symbol = symbol.Trim().ToUpperInvariant();
-        Date = date;
-        Source = source.Trim();
-        AvailableAtUtc = UtcTimestamp.NormalizeUtc(availableAtUtc);
-        ContentHash = normalizedHash;
-    }
-
-    public MarketBarKey ToKey() => new(Symbol, Date, Source, AvailableAtUtc);
-
-    public static MarketBarManifestEntry From(MarketBar bar)
-    {
-        ArgumentNullException.ThrowIfNull(bar);
-        return new MarketBarManifestEntry(bar.Symbol, bar.Date, bar.Source, bar.AvailableAtUtc, bar.ContentHash);
-    }
-}
-
-/// <summary>
 /// Manifest entry pinning a specific <see cref="NewsItem"/> revision key and content hash.
 /// </summary>
 public sealed record NewsItemManifestEntry
@@ -170,64 +113,72 @@ public sealed record NewsItemManifestEntry
 }
 
 /// <summary>
-/// Deterministically ordered manifest of exact record keys and content hashes included in a
-/// <see cref="PointInTimeSnapshot"/>, persisted per <see cref="DecisionRun"/> so reconstruction
-/// never depends on caller-supplied filters or mutable point-in-time queries.
+/// Compact, deterministically serialized manifest persisted per <see cref="DecisionRun"/>.
+/// Because <c>market_bars</c> is append-only (UPDATE/DELETE blocked by SQLite triggers), bars are
+/// pinned by a compact watermark (<see cref="AsOfUtc"/>, <see cref="MaxBarIngestedAtUtc"/>,
+/// <see cref="BarCount"/>, <see cref="ManifestSha256"/>, and optional scope filters), while
+/// <see cref="NewsItems"/> retain full exact record keys and content hashes.
 /// </summary>
 public sealed class SnapshotManifest
 {
     private const string DateFormat = "yyyy-MM-dd";
 
-    public static SnapshotManifest Empty { get; } = new([], []);
+    public static SnapshotManifest Empty { get; } = new(
+        DateTimeOffset.UnixEpoch,
+        null,
+        0,
+        ContentHash.ComputeBarManifestHash([]),
+        []);
 
-    public IReadOnlyList<MarketBarManifestEntry> MarketBars { get; }
+    public static SnapshotManifest CreateEmpty(DateTimeOffset asOfUtc) => new(
+        asOfUtc,
+        null,
+        0,
+        ContentHash.ComputeBarManifestHash([]),
+        []);
+
+    public DateTimeOffset AsOfUtc { get; }
+    public DateTimeOffset? MaxBarIngestedAtUtc { get; }
+    public int BarCount { get; }
+    public string ManifestSha256 { get; }
+    public IReadOnlyList<string>? Symbols { get; }
+    public DateOnly? FromDate { get; }
+    public DateOnly? ToDate { get; }
     public IReadOnlyList<NewsItemManifestEntry> NewsItems { get; }
 
     public SnapshotManifest(
-        IEnumerable<MarketBarManifestEntry> marketBars,
-        IEnumerable<NewsItemManifestEntry> newsItems)
+        DateTimeOffset asOfUtc,
+        DateTimeOffset? maxBarIngestedAtUtc,
+        int barCount,
+        string manifestSha256,
+        IEnumerable<NewsItemManifestEntry> newsItems,
+        IEnumerable<string>? symbols = null,
+        DateOnly? fromDate = null,
+        DateOnly? toDate = null)
     {
-        ArgumentNullException.ThrowIfNull(marketBars);
-        ArgumentNullException.ThrowIfNull(newsItems);
+        ArgumentOutOfRangeException.ThrowIfNegative(barCount);
 
-        var barsList = new List<MarketBarManifestEntry>();
-        var barKeys = new HashSet<MarketBarKey>();
-        foreach (var entry in marketBars)
+        if (string.IsNullOrWhiteSpace(manifestSha256))
         {
-            ArgumentNullException.ThrowIfNull(entry);
-            if (!barKeys.Add(entry.ToKey()))
-            {
-                throw new ArgumentException(
-                    $"Duplicate MarketBar key in SnapshotManifest: ({entry.Symbol}, {entry.Date.ToString(DateFormat, CultureInfo.InvariantCulture)}, " +
-                    $"{entry.Source}, {UtcTimestamp.FormatCanonicalUtc(entry.AvailableAtUtc)}).",
-                    nameof(marketBars));
-            }
-
-            barsList.Add(entry);
+            throw new ArgumentException("ManifestSha256 cannot be null, empty, or whitespace.", nameof(manifestSha256));
         }
 
-        barsList.Sort(static (a, b) =>
+        var normalizedManifestHash = manifestSha256.Trim();
+        if (!ContentHash.IsValidSha256Hex(normalizedManifestHash))
         {
-            var cmp = string.Compare(a.Symbol, b.Symbol, StringComparison.Ordinal);
-            if (cmp != 0)
-            {
-                return cmp;
-            }
+            throw new ArgumentException(
+                $"ManifestSha256 must be a {ContentHash.Sha256HexLength}-character lowercase hex SHA-256 digest.",
+                nameof(manifestSha256));
+        }
 
-            cmp = a.Date.CompareTo(b.Date);
-            if (cmp != 0)
-            {
-                return cmp;
-            }
+        if (fromDate.HasValue && toDate.HasValue && fromDate.Value > toDate.Value)
+        {
+            throw new ArgumentException(
+                $"FromDate ({fromDate.Value:yyyy-MM-dd}) cannot be after ToDate ({toDate.Value:yyyy-MM-dd}).",
+                nameof(fromDate));
+        }
 
-            cmp = string.Compare(a.Source, b.Source, StringComparison.Ordinal);
-            if (cmp != 0)
-            {
-                return cmp;
-            }
-
-            return a.AvailableAtUtc.UtcTicks.CompareTo(b.AvailableAtUtc.UtcTicks);
-        });
+        ArgumentNullException.ThrowIfNull(newsItems);
 
         var newsList = new List<NewsItemManifestEntry>();
         var newsKeys = new HashSet<NewsItemKey>();
@@ -255,32 +206,65 @@ public sealed class SnapshotManifest
             return a.AvailableAtUtc.UtcTicks.CompareTo(b.AvailableAtUtc.UtcTicks);
         });
 
-        MarketBars = Array.AsReadOnly(barsList.ToArray());
+        AsOfUtc = UtcTimestamp.NormalizeUtc(asOfUtc);
+        MaxBarIngestedAtUtc = maxBarIngestedAtUtc.HasValue
+            ? UtcTimestamp.NormalizeUtc(maxBarIngestedAtUtc.Value)
+            : null;
+        BarCount = barCount;
+        ManifestSha256 = normalizedManifestHash;
+        Symbols = NormalizeOptionalSymbols(symbols);
+        FromDate = fromDate;
+        ToDate = toDate;
         NewsItems = Array.AsReadOnly(newsList.ToArray());
     }
 
     public static SnapshotManifest FromSnapshot(PointInTimeSnapshot snapshot)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
+
+        var barCount = snapshot.MarketBars.Count;
+        DateTimeOffset? maxIngestedAt = null;
+        if (barCount > 0)
+        {
+            foreach (var bar in snapshot.MarketBars)
+            {
+                if (bar.IngestedAtUtc.HasValue)
+                {
+                    var norm = UtcTimestamp.NormalizeUtc(bar.IngestedAtUtc.Value);
+                    if (!maxIngestedAt.HasValue || norm.UtcTicks > maxIngestedAt.Value.UtcTicks)
+                    {
+                        maxIngestedAt = norm;
+                    }
+                }
+            }
+        }
+
+        var manifestSha256 = ContentHash.ComputeBarManifestHash(snapshot.MarketBars);
+
         return new SnapshotManifest(
-            snapshot.MarketBars.Select(MarketBarManifestEntry.From),
-            snapshot.NewsItems.Select(NewsItemManifestEntry.From));
+            snapshot.AsOfUtc,
+            maxIngestedAt,
+            barCount,
+            manifestSha256,
+            snapshot.NewsItems.Select(NewsItemManifestEntry.From),
+            snapshot.ScopeSymbols,
+            snapshot.ScopeFromDate,
+            snapshot.ScopeToDate);
     }
 
     public string ToCanonicalJson()
     {
         var dto = new SnapshotManifestDto
         {
-            MarketBars = MarketBars
-                .Select(b => new MarketBarEntryDto
-                {
-                    Symbol = b.Symbol,
-                    Date = b.Date.ToString(DateFormat, CultureInfo.InvariantCulture),
-                    Source = b.Source,
-                    AvailableAt = UtcTimestamp.FormatCanonicalUtc(b.AvailableAtUtc),
-                    ContentHash = b.ContentHash
-                })
-                .ToArray(),
+            AsOf = UtcTimestamp.FormatCanonicalUtc(AsOfUtc),
+            MaxBarIngestedAt = MaxBarIngestedAtUtc.HasValue
+                ? UtcTimestamp.FormatCanonicalUtc(MaxBarIngestedAtUtc.Value)
+                : null,
+            BarCount = BarCount,
+            ManifestSha256 = ManifestSha256,
+            Symbols = Symbols?.ToArray(),
+            FromDate = FromDate?.ToString(DateFormat, CultureInfo.InvariantCulture),
+            ToDate = ToDate?.ToString(DateFormat, CultureInfo.InvariantCulture),
             NewsItems = NewsItems
                 .Select(n => new NewsItemEntryDto
                 {
@@ -311,24 +295,41 @@ public sealed class SnapshotManifest
             throw new FormatException($"SnapshotManifest JSON is malformed: {ex.Message}", ex);
         }
 
-        if (dto is null || dto.MarketBars is null || dto.NewsItems is null)
+        if (dto is null
+            || string.IsNullOrWhiteSpace(dto.AsOf)
+            || !dto.BarCount.HasValue
+            || string.IsNullOrWhiteSpace(dto.ManifestSha256)
+            || dto.NewsItems is null)
         {
-            throw new FormatException("SnapshotManifest JSON must contain non-null 'market_bars' and 'news_items' arrays.");
+            throw new FormatException(
+                "SnapshotManifest JSON must contain 'as_of', 'bar_count', 'manifest_sha256', and non-null 'news_items'.");
         }
 
-        var bars = new MarketBarManifestEntry[dto.MarketBars.Length];
-        for (var i = 0; i < dto.MarketBars.Length; i++)
-        {
-            var entry = dto.MarketBars[i]
-                ?? throw new FormatException($"SnapshotManifest 'market_bars[{i}]' cannot be null.");
+        var asOfUtc = UtcTimestamp.ParseExplicitOffsetUtc(dto.AsOf);
+        DateTimeOffset? maxBarIngestedAtUtc = !string.IsNullOrWhiteSpace(dto.MaxBarIngestedAt)
+            ? UtcTimestamp.ParseExplicitOffsetUtc(dto.MaxBarIngestedAt)
+            : null;
 
-            if (!DateOnly.TryParseExact(entry.Date, DateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var date))
+        DateOnly? fromDate = null;
+        if (!string.IsNullOrWhiteSpace(dto.FromDate))
+        {
+            if (!DateOnly.TryParseExact(dto.FromDate, DateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsedFrom))
             {
-                throw new FormatException($"SnapshotManifest 'market_bars[{i}].date' value '{entry.Date}' must use format '{DateFormat}'.");
+                throw new FormatException($"SnapshotManifest 'from_date' value '{dto.FromDate}' must use format '{DateFormat}'.");
             }
 
-            var availableAtUtc = UtcTimestamp.ParseExplicitOffsetUtc(entry.AvailableAt ?? string.Empty);
-            bars[i] = new MarketBarManifestEntry(entry.Symbol ?? string.Empty, date, entry.Source ?? string.Empty, availableAtUtc, entry.ContentHash ?? string.Empty);
+            fromDate = parsedFrom;
+        }
+
+        DateOnly? toDate = null;
+        if (!string.IsNullOrWhiteSpace(dto.ToDate))
+        {
+            if (!DateOnly.TryParseExact(dto.ToDate, DateFormat, CultureInfo.InvariantCulture, DateTimeStyles.None, out var parsedTo))
+            {
+                throw new FormatException($"SnapshotManifest 'to_date' value '{dto.ToDate}' must use format '{DateFormat}'.");
+            }
+
+            toDate = parsedTo;
         }
 
         var news = new NewsItemManifestEntry[dto.NewsItems.Length];
@@ -341,34 +342,59 @@ public sealed class SnapshotManifest
             news[i] = new NewsItemManifestEntry(entry.Id ?? string.Empty, availableAtUtc, entry.ContentHash ?? string.Empty);
         }
 
-        return new SnapshotManifest(bars, news);
+        return new SnapshotManifest(
+            asOfUtc,
+            maxBarIngestedAtUtc,
+            dto.BarCount.Value,
+            dto.ManifestSha256,
+            news,
+            dto.Symbols,
+            fromDate,
+            toDate);
+    }
+
+    private static IReadOnlyList<string>? NormalizeOptionalSymbols(IEnumerable<string>? symbols)
+    {
+        if (symbols is null)
+        {
+            return null;
+        }
+
+        var normalized = symbols
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s.Trim().ToUpperInvariant())
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(s => s, StringComparer.Ordinal)
+            .ToArray();
+
+        return normalized.Length == 0 ? null : Array.AsReadOnly(normalized);
     }
 
     private sealed class SnapshotManifestDto
     {
-        [JsonPropertyName("market_bars")]
-        public MarketBarEntryDto[]? MarketBars { get; set; }
+        [JsonPropertyName("as_of")]
+        public string? AsOf { get; set; }
+
+        [JsonPropertyName("max_bar_ingested_at")]
+        public string? MaxBarIngestedAt { get; set; }
+
+        [JsonPropertyName("bar_count")]
+        public int? BarCount { get; set; }
+
+        [JsonPropertyName("manifest_sha256")]
+        public string? ManifestSha256 { get; set; }
+
+        [JsonPropertyName("symbols")]
+        public string[]? Symbols { get; set; }
+
+        [JsonPropertyName("from_date")]
+        public string? FromDate { get; set; }
+
+        [JsonPropertyName("to_date")]
+        public string? ToDate { get; set; }
 
         [JsonPropertyName("news_items")]
         public NewsItemEntryDto[]? NewsItems { get; set; }
-    }
-
-    private sealed class MarketBarEntryDto
-    {
-        [JsonPropertyName("symbol")]
-        public string? Symbol { get; set; }
-
-        [JsonPropertyName("date")]
-        public string? Date { get; set; }
-
-        [JsonPropertyName("source")]
-        public string? Source { get; set; }
-
-        [JsonPropertyName("available_at")]
-        public string? AvailableAt { get; set; }
-
-        [JsonPropertyName("content_hash")]
-        public string? ContentHash { get; set; }
     }
 
     private sealed class NewsItemEntryDto

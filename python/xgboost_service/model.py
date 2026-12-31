@@ -102,15 +102,18 @@ def compute_features_up_to(bars: BarArrays, end_index: int) -> np.ndarray:
         prev_adj = adj[:-1]
         daily_ret[1:] = np.where(prev_adj > 0.0, adj[1:] / np.where(prev_adj > 0.0, prev_adj, 1.0) - 1.0, np.nan)
 
-    # True range (causal)
+    # True range on total-return adjusted OHLC basis (causal)
+    scale = np.where(close > 0.0, adj / np.where(close > 0.0, close, 1.0), 1.0)
+    adj_high = high * scale
+    adj_low = low * scale
     tr = np.full(n, np.nan, dtype=np.float64)
     if n > 0:
-        tr[0] = high[0] - low[0]
+        tr[0] = adj_high[0] - adj_low[0]
     if n > 1:
-        prev_close = close[:-1]
+        prev_adj = adj[:-1]
         tr[1:] = np.maximum(
-            high[1:] - low[1:],
-            np.maximum(np.abs(high[1:] - prev_close), np.abs(low[1:] - prev_close)),
+            adj_high[1:] - adj_low[1:],
+            np.maximum(np.abs(adj_high[1:] - prev_adj), np.abs(adj_low[1:] - prev_adj)),
         )
 
     def fill_return(col: int, lookback: int) -> None:
@@ -131,7 +134,7 @@ def compute_features_up_to(bars: BarArrays, end_index: int) -> np.ndarray:
         if i >= 20:
             features[i, 7] = float(np.std(daily_ret[i - 19 : i + 1], ddof=1))
             atr20 = float(np.mean(tr[i - 19 : i + 1]))
-            features[i, 8] = atr20 / close[i] if close[i] > 0 else np.nan
+            features[i, 8] = atr20 / adj[i] if adj[i] > 0 else np.nan
         if i >= 19:
             sma20 = float(np.mean(adj[i - 19 : i + 1]))
             features[i, 9] = adj[i] / sma20 - 1.0 if sma20 > 0 else np.nan

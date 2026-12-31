@@ -73,6 +73,71 @@ public static class TechnicalIndicators
 
         return sumTr / period;
     }
+
+    /// <summary>
+    /// Ratio-scaled total-return adjusted open price (<c>Open * AdjustedClose / Close</c>).
+    /// Falls back to raw <c>Open</c> only if <c>Close &lt;= 0</c>.
+    /// </summary>
+    public static decimal GetAdjustedOpen(MarketBar bar)
+    {
+        ArgumentNullException.ThrowIfNull(bar);
+        return bar.Close > 0m ? bar.Open * (bar.AdjustedClose / bar.Close) : bar.Open;
+    }
+
+    /// <summary>
+    /// Ratio-scaled total-return adjusted high price (<c>High * AdjustedClose / Close</c>).
+    /// </summary>
+    public static decimal GetAdjustedHigh(MarketBar bar)
+    {
+        ArgumentNullException.ThrowIfNull(bar);
+        return bar.Close > 0m ? bar.High * (bar.AdjustedClose / bar.Close) : bar.High;
+    }
+
+    /// <summary>
+    /// Ratio-scaled total-return adjusted low price (<c>Low * AdjustedClose / Close</c>).
+    /// </summary>
+    public static decimal GetAdjustedLow(MarketBar bar)
+    {
+        ArgumentNullException.ThrowIfNull(bar);
+        return bar.Close > 0m ? bar.Low * (bar.AdjustedClose / bar.Close) : bar.Low;
+    }
+
+    /// <summary>
+    /// Computes simple moving Average True Range over the last <paramref name="period"/> bars
+    /// using ratio-scaled total-return adjusted OHLC (<c>AdjustedClose / Close</c> factor).
+    /// Prevents ex-dividend price drops from inflating ATR or triggering false stop exits.
+    /// </summary>
+    public static decimal? ComputeAdjustedAtr(
+        IReadOnlyList<MarketBar> sortedBars,
+        int period = DefaultAtrPeriod)
+    {
+        ArgumentNullException.ThrowIfNull(sortedBars);
+        if (period <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(period), period, "ATR period must be positive.");
+        }
+
+        if (sortedBars.Count <= period)
+        {
+            return null;
+        }
+
+        var startIndex = sortedBars.Count - period;
+        var sumTr = 0m;
+        for (var i = startIndex; i < sortedBars.Count; i++)
+        {
+            var bar = sortedBars[i];
+            var adjHigh = GetAdjustedHigh(bar);
+            var adjLow = GetAdjustedLow(bar);
+            var prevAdjClose = sortedBars[i - 1].AdjustedClose;
+            var tr1 = adjHigh - adjLow;
+            var tr2 = Math.Abs(adjHigh - prevAdjClose);
+            var tr3 = Math.Abs(adjLow - prevAdjClose);
+            sumTr += Math.Max(tr1, Math.Max(tr2, tr3));
+        }
+
+        return sumTr / period;
+    }
 }
 
 /// <summary>

@@ -18,6 +18,14 @@ public interface IPointInTimeDataRepository
         DateOnly? toDate = null,
         CancellationToken ct = default);
 
+    Task<IReadOnlyList<MarketBar>> GetMarketBarsByWatermarkAsync(
+        DateTimeOffset asOfUtc,
+        DateTimeOffset? maxIngestedAtUtc = null,
+        IReadOnlyCollection<string>? symbols = null,
+        DateOnly? fromDate = null,
+        DateOnly? toDate = null,
+        CancellationToken ct = default);
+
     Task<IReadOnlyList<NewsItem>> GetNewsItemsAsOfAsync(
         DateTimeOffset asOfUtc,
         IReadOnlyCollection<string>? symbols = null,

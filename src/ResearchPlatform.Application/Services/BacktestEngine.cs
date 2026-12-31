@@ -278,7 +278,7 @@ public sealed class BacktestEngine
                         g => g.OrderByDescending(b => b.AvailableAtUtc.UtcTicks)
                             .ThenBy(b => b.Source, StringComparer.Ordinal)
                             .First()
-                            .Close,
+                            .AdjustedClose,
                         StringComparer.Ordinal);
 
                 foreach (var (sym, stopPrice) in activeStops)
@@ -290,8 +290,16 @@ public sealed class BacktestEngine
                 }
             }
 
-            var shouldBuyAndHoldInit = (arm == ExperimentArm.A0Spy || arm == ExperimentArm.A0EqualWeight) && !initializedBuyAndHold;
-            if (!shouldBuyAndHoldInit && !isRebalanceDay && stoppedSymbols.Count == 0)
+            var isBuyAndHold = arm == ExperimentArm.A0Spy || arm == ExperimentArm.A0EqualWeight;
+            var shouldBuyAndHoldInit = isBuyAndHold && !initializedBuyAndHold;
+            if (isBuyAndHold)
+            {
+                if (!shouldBuyAndHoldInit)
+                {
+                    continue;
+                }
+            }
+            else if (!isRebalanceDay && stoppedSymbols.Count == 0)
             {
                 continue;
             }
@@ -439,10 +447,10 @@ public sealed class BacktestEngine
                 decimal? stopPrice = null;
                 if (symBars.Length > TechnicalIndicators.DefaultAtrPeriod)
                 {
-                    var atr20 = TechnicalIndicators.ComputeAtr(symBars, TechnicalIndicators.DefaultAtrPeriod);
+                    var atr20 = TechnicalIndicators.ComputeAdjustedAtr(symBars, TechnicalIndicators.DefaultAtrPeriod);
                     if (atr20.HasValue && atr20.Value > 0m)
                     {
-                        var sizing = PositionSizingPolicy.Compute(symBars[^1].Close, atr20.Value);
+                        var sizing = PositionSizingPolicy.Compute(symBars[^1].AdjustedClose, atr20.Value);
                         fullSizedWeight = sizing.TargetWeight;
                         stopDistancePct = sizing.StopDistancePct;
                         stopPrice = sizing.StopPrice;
@@ -757,7 +765,7 @@ public sealed class BacktestEngine
                     continue;
                 }
 
-                var openPrice = bar.Open;
+                var openPrice = TechnicalIndicators.GetAdjustedOpen(bar);
                 if (openPrice <= 0m)
                 {
                     continue;
@@ -819,7 +827,7 @@ public sealed class BacktestEngine
             {
                 if (barsBySymbol.TryGetValue(sym, out var byDate) && byDate.TryGetValue(date, out var bar))
                 {
-                    _lastClose[sym] = bar.Close;
+                    _lastClose[sym] = bar.AdjustedClose;
                 }
 
                 if (qty != 0m && _lastClose.TryGetValue(sym, out var close))
@@ -848,7 +856,7 @@ public sealed class BacktestEngine
             }
 
             var price = barsBySymbol.TryGetValue(symbol, out var byDate) && byDate.TryGetValue(date, out var bar)
-                ? bar.Close
+                ? bar.AdjustedClose
                 : (_lastClose.TryGetValue(symbol, out var lc) ? lc : 0m);
             return (qty * price) / CurrentEquity;
         }
@@ -877,7 +885,7 @@ public sealed class BacktestEngine
         {
             if (barsBySymbol.TryGetValue(symbol, out var byDate) && byDate.TryGetValue(date, out var bar))
             {
-                return bar.Open;
+                return TechnicalIndicators.GetAdjustedOpen(bar);
             }
 
             return _lastClose.TryGetValue(symbol, out var lc) ? lc : 0m;

@@ -147,12 +147,30 @@ public sealed class SqlitePointInTimeDataRepository : IPointInTimeDataRepository
         return new IngestionResult(inserted, skipped);
     }
 
-    public async Task<IReadOnlyList<MarketBar>> GetMarketBarsAsOfAsync(
+    public Task<IReadOnlyList<MarketBar>> GetMarketBarsAsOfAsync(
         DateTimeOffset asOfUtc,
         IReadOnlyCollection<string>? symbols = null,
         DateOnly? fromDate = null,
         DateOnly? toDate = null,
-        CancellationToken ct = default)
+        CancellationToken ct = default) =>
+        QueryMarketBarsAsync(asOfUtc, maxIngestedAtUtc: null, symbols, fromDate, toDate, ct);
+
+    public Task<IReadOnlyList<MarketBar>> GetMarketBarsByWatermarkAsync(
+        DateTimeOffset asOfUtc,
+        DateTimeOffset? maxIngestedAtUtc = null,
+        IReadOnlyCollection<string>? symbols = null,
+        DateOnly? fromDate = null,
+        DateOnly? toDate = null,
+        CancellationToken ct = default) =>
+        QueryMarketBarsAsync(asOfUtc, maxIngestedAtUtc, symbols, fromDate, toDate, ct);
+
+    private async Task<IReadOnlyList<MarketBar>> QueryMarketBarsAsync(
+        DateTimeOffset asOfUtc,
+        DateTimeOffset? maxIngestedAtUtc,
+        IReadOnlyCollection<string>? symbols,
+        DateOnly? fromDate,
+        DateOnly? toDate,
+        CancellationToken ct)
     {
         var normalizedAsOf = UtcTimestamp.NormalizeUtc(asOfUtc);
         var asOfText = UtcTimestamp.FormatCanonicalUtc(normalizedAsOf);
@@ -199,6 +217,14 @@ public sealed class SqlitePointInTimeDataRepository : IPointInTimeDataRepository
             """);
 
         command.Parameters.AddWithValue("@as_of", asOfText);
+
+        if (maxIngestedAtUtc.HasValue)
+        {
+            var normalizedMaxIngested = UtcTimestamp.NormalizeUtc(maxIngestedAtUtc.Value);
+            sql.AppendLine();
+            sql.Append("      AND ingested_at <= @max_ingested_at");
+            command.Parameters.AddWithValue("@max_ingested_at", UtcTimestamp.FormatCanonicalUtc(normalizedMaxIngested));
+        }
 
         if (normalizedSymbols is not null)
         {

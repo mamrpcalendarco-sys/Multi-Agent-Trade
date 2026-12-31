@@ -12,13 +12,19 @@ public sealed class PointInTimeSnapshot
     public DateTimeOffset AsOfUtc { get; }
     public IReadOnlyList<MarketBar> MarketBars { get; }
     public IReadOnlyList<NewsItem> NewsItems { get; }
+    public IReadOnlyList<string>? ScopeSymbols { get; }
+    public DateOnly? ScopeFromDate { get; }
+    public DateOnly? ScopeToDate { get; }
     public string SnapshotHash { get; }
     public SnapshotManifest Manifest { get; }
 
     public PointInTimeSnapshot(
         DateTimeOffset asOfUtc,
         IEnumerable<MarketBar> marketBars,
-        IEnumerable<NewsItem> newsItems)
+        IEnumerable<NewsItem> newsItems,
+        IEnumerable<string>? scopeSymbols = null,
+        DateOnly? scopeFromDate = null,
+        DateOnly? scopeToDate = null)
     {
         ArgumentNullException.ThrowIfNull(marketBars);
         ArgumentNullException.ThrowIfNull(newsItems);
@@ -91,7 +97,24 @@ public sealed class PointInTimeSnapshot
 
         MarketBars = Array.AsReadOnly(barsList.ToArray());
         NewsItems = Array.AsReadOnly(newsList.ToArray());
+        ScopeSymbols = scopeSymbols is null
+            ? null
+            : NormalizeOptionalSymbols(scopeSymbols);
+        ScopeFromDate = scopeFromDate;
+        ScopeToDate = scopeToDate;
         SnapshotHash = ContentHash.ComputeSnapshotHash(AsOfUtc, MarketBars, NewsItems);
         Manifest = SnapshotManifest.FromSnapshot(this);
+    }
+
+    private static IReadOnlyList<string>? NormalizeOptionalSymbols(IEnumerable<string> symbols)
+    {
+        var normalized = symbols
+            .Where(s => !string.IsNullOrWhiteSpace(s))
+            .Select(s => s.Trim().ToUpperInvariant())
+            .Distinct(StringComparer.Ordinal)
+            .OrderBy(s => s, StringComparer.Ordinal)
+            .ToArray();
+
+        return normalized.Length == 0 ? null : Array.AsReadOnly(normalized);
     }
 }

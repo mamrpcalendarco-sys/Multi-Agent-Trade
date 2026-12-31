@@ -49,7 +49,7 @@ public sealed class DecisionLogService
             .GetNewsItemsAsOfAsync(normalizedAsOfUtc, normalizedSymbols, normalizedPublishedFromUtc, ct)
             .ConfigureAwait(false);
 
-        return new PointInTimeSnapshot(normalizedAsOfUtc, bars, news);
+        return new PointInTimeSnapshot(normalizedAsOfUtc, bars, news, normalizedSymbols, fromDate, toDate);
     }
 
     public async Task<(DecisionRun Run, PointInTimeSnapshot Snapshot)> StartDecisionRunAsync(
@@ -122,32 +122,41 @@ public sealed class DecisionLogService
         var signals = await _decisionLogRepository.GetSignalsForRunAsync(runId, ct).ConfigureAwait(false);
         var manifest = run.InputSnapshotManifest;
 
-        var barKeys = manifest.MarketBars.Select(e => e.ToKey()).ToArray();
-        var newsKeys = manifest.NewsItems.Select(e => e.ToKey()).ToArray();
+        IReadOnlyList<MarketBar> bars;
+        if (manifest.BarCount == 0)
+        {
+            bars = Array.Empty<MarketBar>();
+        }
+        else
+        {
+            bars = await _dataRepository
+                .GetMarketBarsByWatermarkAsync(
+                    manifest.AsOfUtc,
+                    manifest.MaxBarIngestedAtUtc,
+                    manifest.Symbols,
+                    manifest.FromDate,
+                    manifest.ToDate,
+                    ct)
+                .ConfigureAwait(false);
+        }
 
-        var bars = await _dataRepository.GetMarketBarsByKeysAsync(barKeys, ct).ConfigureAwait(false);
+        var newsKeys = manifest.NewsItems.Select(e => e.ToKey()).ToArray();
         var news = await _dataRepository.GetNewsItemsByKeysAsync(newsKeys, ct).ConfigureAwait(false);
 
-        var snapshot = new PointInTimeSnapshot(run.AsOfUtc, bars, news);
+        var snapshot = new PointInTimeSnapshot(
+            run.AsOfUtc,
+            bars,
+            news,
+            manifest.Symbols,
+            manifest.FromDate,
+            manifest.ToDate);
 
-        var barsMatch = snapshot.MarketBars.Count == manifest.MarketBars.Count;
-        if (barsMatch)
-        {
-            for (var i = 0; i < manifest.MarketBars.Count; i++)
-            {
-                var actual = snapshot.MarketBars[i];
-                var expected = manifest.MarketBars[i];
-                if (!string.Equals(actual.Symbol, expected.Symbol, StringComparison.Ordinal)
-                    || actual.Date != expected.Date
-                    || !string.Equals(actual.Source, expected.Source, StringComparison.Ordinal)
-                    || actual.AvailableAtUtc.UtcTicks != expected.AvailableAtUtc.UtcTicks
-                    || !string.Equals(actual.ContentHash, expected.ContentHash, StringComparison.Ordinal))
-                {
-                    barsMatch = false;
-                    break;
-                }
-            }
-        }
+        var barsCountMatch = snapshot.MarketBars.Count == manifest.BarCount;
+        var barsHashMatch = string.Equals(
+            ContentHash.ComputeBarManifestHash(snapshot.MarketBars),
+            manifest.ManifestSha256,
+            StringComparison.Ordinal);
+        var barsMatch = barsCountMatch && barsHashMatch;
 
         var newsMatch = snapshot.NewsItems.Count == manifest.NewsItems.Count;
         if (newsMatch)

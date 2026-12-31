@@ -70,15 +70,11 @@ public sealed class DecisionRun
 
         var normalizedAsOfUtc = UtcTimestamp.NormalizeUtc(asOfUtc);
 
-        foreach (var barEntry in inputSnapshotManifest.MarketBars)
+        if (inputSnapshotManifest.AsOfUtc > normalizedAsOfUtc)
         {
-            if (barEntry.AvailableAtUtc > normalizedAsOfUtc)
-            {
-                throw new PointInTimeViolationException(
-                    $"DecisionRun manifest MarketBar ({barEntry.Symbol}, {barEntry.Date:yyyy-MM-dd}, {barEntry.Source}) has " +
-                    $"available_at={UtcTimestamp.FormatCanonicalUtc(barEntry.AvailableAtUtc)} " +
-                    $"strictly after as_of={UtcTimestamp.FormatCanonicalUtc(normalizedAsOfUtc)}.");
-            }
+            throw new PointInTimeViolationException(
+                $"DecisionRun manifest has as_of={UtcTimestamp.FormatCanonicalUtc(inputSnapshotManifest.AsOfUtc)} " +
+                $"strictly after run as_of={UtcTimestamp.FormatCanonicalUtc(normalizedAsOfUtc)}.");
         }
 
         foreach (var newsEntry in inputSnapshotManifest.NewsItems)

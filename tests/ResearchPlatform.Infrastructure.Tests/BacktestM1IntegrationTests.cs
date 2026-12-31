@@ -53,6 +53,109 @@ public sealed class BacktestM1IntegrationTests
     }
 
     [Fact]
+    public async Task BacktestEngine_BuyAndHoldArms_StayInvestedAcrossMultipleRebalanceDates()
+    {
+        using var db = new TempSqliteDatabase();
+        await db.InitializeAsync();
+
+        // Build 30 weekdays (~6 ISO weeks) of monotonically rising bars for all 4 ETFs.
+        var bars = new List<MarketBar>();
+        var d = new DateOnly(2025, 1, 2);
+        var dayIdx = 0;
+        while (dayIdx < 30)
+        {
+            if (d.DayOfWeek is not DayOfWeek.Saturday and not DayOfWeek.Sunday)
+            {
+                foreach (var sym in TradingUniverse.Symbols)
+                {
+                    var open = 100m + dayIdx;
+                    var close = open + 0.5m;
+                    var avail = new DateTimeOffset(d.ToDateTime(new TimeOnly(22, 0)), TimeSpan.Zero);
+                    bars.Add(new MarketBar(sym, d, open, close + 0.5m, open - 0.5m, close, 1_000_000, close, avail, "synthetic_test_only"));
+                }
+
+                dayIdx++;
+            }
+
+            d = d.AddDays(1);
+        }
+
+        await db.DataRepository.IngestMarketBarsAsync(bars);
+        var dates = bars.Select(b => b.Date).Distinct().OrderBy(x => x).ToArray();
+        var engine = new BacktestEngine(db.DataRepository, db.DecisionLogService, db.OutcomeRepository, db.ExperimentRepository);
+
+        var a0Spy = await engine.RunAsync(ExperimentArm.A0Spy, dates[0], dates[^1]);
+        var a0Ew = await engine.RunAsync(ExperimentArm.A0EqualWeight, dates[0], dates[^1]);
+
+        // Must enter once and never liquidate on subsequent Friday rebalances.
+        Assert.Single(a0Spy.DecisionRunIds);
+        Assert.Single(a0Ew.DecisionRunIds);
+        Assert.InRange(a0Spy.Primary5Bps.Turnover, 0.99m, 1.01m);
+        Assert.InRange(a0Ew.Primary5Bps.Turnover, 0.99m, 1.01m);
+
+        // Filled at day 1 open (101.0), marked at final close (129.5) -> ~+28.2% gross, slightly less after 5 bps entry fee.
+        Assert.InRange(a0Spy.Primary5Bps.NetReturn, 0.27m, 0.29m);
+        Assert.InRange(a0Ew.Primary5Bps.NetReturn, 0.27m, 0.29m);
+        Assert.True(a0Spy.Sensitivity15Bps.NetReturn < a0Spy.Primary5Bps.NetReturn);
+    }
+
+    [Fact]
+    public async Task BacktestEngine_DividendPayingBars_CapturesTotalReturnAndAvoidsFalseExDivStop()
+    {
+        using var db = new TempSqliteDatabase();
+        await db.InitializeAsync();
+
+        // 150 weekdays with steady uptrend in adjusted_close (100 -> 114.9).
+        // On day 135, a large cash dividend causes raw OHLC to drop -6% while adjusted_close continues rising smoothly.
+        var bars = new List<MarketBar>();
+        var d = new DateOnly(2025, 1, 2);
+        var added = 0;
+        const decimal exDivRawFactor = 0.94m; // -6% ex-div drop in raw price
+        while (added < 150)
+        {
+            if (d.DayOfWeek is not DayOfWeek.Saturday and not DayOfWeek.Sunday)
+            {
+                var adjClose = 100m + (added * 0.1m);
+                var adjOpen = adjClose - 0.05m;
+                var adjHigh = adjClose + 0.30m;
+                var adjLow = adjOpen - 0.30m;
+
+                // Prior to day 135, raw = adj / exDivRawFactor so that after ex-div drop raw == adj (standard Tiingo backward adjustment).
+                var rawScale = added < 135 ? (1m / exDivRawFactor) : 1m;
+                var open = Math.Round(adjOpen * rawScale, 4);
+                var high = Math.Round(adjHigh * rawScale, 4);
+                var low = Math.Round(adjLow * rawScale, 4);
+                var close = Math.Round(adjClose * rawScale, 4);
+                var avail = new DateTimeOffset(d.ToDateTime(new TimeOnly(22, 0)), TimeSpan.Zero);
+
+                bars.Add(new MarketBar("SPY", d, open, high, low, close, 1_000_000, Math.Round(adjClose, 4), avail, "synthetic_test_only"));
+                added++;
+            }
+
+            d = d.AddDays(1);
+        }
+
+        await db.DataRepository.IngestMarketBarsAsync(bars);
+        var dates = bars.Select(b => b.Date).Distinct().OrderBy(x => x).ToArray();
+        var fromDate = dates[130]; // before ex-div drop at 135
+        var toDate = dates[^1];
+        var engine = new BacktestEngine(db.DataRepository, db.DecisionLogService, db.OutcomeRepository, db.ExperimentRepository);
+
+        var a0Spy = await engine.RunAsync(ExperimentArm.A0Spy, fromDate, toDate);
+        var a1 = await engine.RunAsync(ExperimentArm.A1Momentum, fromDate, toDate, universeSymbols: ["SPY"]);
+
+        // Entry fills at day 131 adjusted open (113.05), final adjusted close is 114.90 -> ~+1.64% total return.
+        // If SimBook had used raw prices, the -6% ex-div drop would have produced ~-4.5%!
+        Assert.InRange(a0Spy.Primary5Bps.NetReturn, 0.015m, 0.018m);
+        Assert.True(a0Spy.Primary5Bps.MaxDrawdown < 0.01m);
+
+        // A1 must NOT falsely trigger a 2*ATR(20) stop on the raw -6% ex-div drop (so turnover stays ~0.25 entry only, not entry+exit+re-entry).
+        Assert.True(a1.Primary5Bps.NetReturn > 0m);
+        Assert.True(a1.Primary5Bps.MaxDrawdown < 0.01m);
+        Assert.InRange(a1.Primary5Bps.Turnover, 0.24m, 0.27m);
+    }
+
+    [Fact]
     public async Task BacktestEngine_A2XgBoost_RunsRealPythonServiceAndPassesLookAheadTest()
     {
         var xgb = new PythonXgBoostSignalGenerator();

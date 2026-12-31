@@ -1,6 +1,6 @@
 # Multi-Agent-Trade — Implementation & Verification Report
 
-**Date:** 2026-12-30  
+**Date:** 2026-12-31  
 **Scope:** Quantitative Research & Simulated Paper-Trading Platform (`docs/TDD.md`, `docs/PLAN.md`, Milestones M0–M4)  
 **Branch:** `main`  
 **Mode:** Research and **simulated paper trading ONLY** (zero real-money execution, zero live broker or exchange integration).
@@ -27,7 +27,8 @@ Clean Architecture implemented in `.NET 10` (`net10.0`, `Nullable=enable`, `Trea
 - `2f81086` — **M2:** Deterministic `RiskRules`, persistent `Kill Switch` (DD >= 15%, reconciliation mismatch, 3 consecutive execution errors, manual trigger; **manual reset only**), idempotent `ExecutionEngine`, and `SqliteSimulatedBroker`.
 - `c2cced3` — **M3:** `TradingAgents v0.7.1` news-only adapter, `point_in_time_local` vendor routing, LangChain token-cost callback with conservative fallback pricing, `yfinance` profile lookup suppression, hard `1.00 USD/day` and `20.00 USD/month` budget guard with concurrency lock, `A3`/`A4` `SignalAggregator`, `LlmVerdictEvaluator`, C# MCP Server, and Antigravity plugin/skill configuration.
 - `b3207ba` — **M4:** `DailyForwardRunner`, `ResearchPlatform.Cli`, end-to-end integration tests (`ForwardRunnerAndCliM4Tests`), and `docs/REPORT.md`.
-- *(this commit)* — Default `openai_compatible` LLM provider (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`), explicit `LLM_INPUT_USD_PER_1M`/`LLM_OUTPUT_USD_PER_1M` pricing, migration `006_M4_LlmEndpointAndPricingMetadata`, `llm-smoke-test` command, and fake loopback server tests.
+- `52c63b1` — Default `openai_compatible` LLM provider (`LLM_BASE_URL`, `LLM_API_KEY`, `LLM_MODEL`), explicit `LLM_INPUT_USD_PER_1M`/`LLM_OUTPUT_USD_PER_1M` pricing, migration `006_M4_LlmEndpointAndPricingMetadata`, `llm-smoke-test` command, and fake loopback server tests.
+- *(this commit)* — Compact watermark `SnapshotManifest` (`as_of`, `max_bar_ingested_at`, `bar_count`, `manifest_sha256` for append-only `market_bars`; full keys/hashes for `news_items`), `A0_SPY`/`A0_EW` buy-and-hold liquidation fix, consistent total-return adjusted-OHLC basis (`SimBook`, stops, adjusted ATR, `XGBoost` `atr_20_ratio`), regression tests, verified Tiingo EOD 2016–2025 backtest metrics, and doc alignment.
 
 ### Database Schema Migrations (SQLite)
 Every connection enforces `PRAGMA foreign_keys = ON;` and `PRAGMA recursive_triggers = ON;` (`SqliteConnectionFactory`). Append-only tables carry `BEFORE UPDATE` and `BEFORE DELETE` triggers that block `UPDATE`, `DELETE`, and `INSERT OR REPLACE`:
@@ -40,7 +41,9 @@ Every connection enforces `PRAGMA foreign_keys = ON;` and `PRAGMA recursive_trig
 6. `006_M4_LlmEndpointAndPricingMetadata` — adds `endpoint_host`, `input_usd_per_1m`, and `output_usd_per_1m` columns to `llm_cost_ledger`.
 
 ### Hard Safety & Reproducibility Guarantees Verified
-- **Point-in-time integrity:** All timestamps require explicit UTC offsets (`Z` or `±HH:MM`), are stored in fixed 28-char UTC format, and queries return only the latest revision with `available_at <= as_of`. Backdated/restated rows ingested later cannot alter historical `DecisionRun` reconstruction from `SnapshotManifest`.
+- **Point-in-time integrity & compact manifest:** All timestamps require explicit UTC offsets (`Z` or `±HH:MM`), are stored in fixed 28-char UTC format, and queries return only the latest revision with `available_at <= as_of`. Because `market_bars` is append-only (UPDATE/DELETE blocked by SQLite triggers), `decision_runs.input_snapshot_manifest_json` stores a **compact watermark + hash** (`as_of`, `max_bar_ingested_at`, `bar_count`, `manifest_sha256`, and optional scope filters `symbols`/`from_date`/`to_date`) reconstructed via `available_at <= as_of AND ingested_at <= max_bar_ingested_at`; `news_items` retain full exact keys and content hashes. Backdated/restated rows ingested later cannot alter historical `DecisionRun` reconstruction.
+- **Total-return price basis (`SimBook`, signals, sizing, stops):** Ratio-scaled total-return adjusted OHLC (`scale = adjusted_close / close`) is used consistently across `A1`/`A2` signals, `XGBoost` `atr_20_ratio`, `PositionSizingPolicy` (`2 * ATR(20)`), daily stop checks, `SimBook` fills at next adjusted open, and close mark-to-market valuation so dividends for `SPY`, `TLT`, and `EFA` are captured accurately and ex-dividend raw drops cannot trigger false stops.
+- **Assumed trading costs:** Backtests report uniform **assumed** transaction costs of **`5 bps` per side** (primary assumption) and **`15 bps` per side** (sensitivity assumption).
 - **Non-bypassable Risk Engine:** `ExecutionEngine.ExecuteApprovedIntentAsync` requires a persisted `TradeIntent` and an approved `RiskDecision` matching `Symbol`, `RunId`, and direction (`Buy`/`Sell`), enforces single-side-per-intent, idempotency keys, cash sufficiency (no implicit leverage/margin), pre-execution reconciliation, and 3-error Kill Switch activation.
 - **Locked risk limits (`RiskRules`):** Max `30%`/ETF, max `100%` total exposure (Long/Flat only), max `1%` risk to `2 * ATR(20)` stop per trade, `10%` DD entry halt (exits allowed), `15%` DD Kill Switch (freezes all positions including stops), stale data blocks new entries (exits allowed).
 - **Isolated MCP surface (`ResearchPlatform.McpServer`):** Exposes **only** `run_backtest`, `compare_experiments`, `get_quant_signal`, `run_llm_assessment`, `get_portfolio`, and `get_decision_log`. DI omits `ExecutionEngine`, `ISimulatedBroker`, `IKillSwitchStore`, and `IManualKillSwitchAdmin` (`SqliteKillSwitchRepository` is bound strictly as `IKillSwitchReader`).
@@ -48,7 +51,7 @@ Every connection enforces `PRAGMA foreign_keys = ON;` and `PRAGMA recursive_trig
 - **LLM aggregation & Verdict Gate:**
   - `A4`: LLM multiplier (`SUPPORT=1.0`, `CAUTION=0.5`, `OPPOSE=0.0`, `TIMEOUT/INVALID=0.0`) applies **only** to positive weight increases (`w_curr + mult * (w_quant - w_curr)`). Never initiates trades or blocks exits/reductions.
   - `A3`: `SUPPORT=full`, `CAUTION=half`, `OPPOSE=0`, `TIMEOUT/INVALID=keep current`.
-  - Verdict Gate (`LlmVerdictEvaluator`): Requires `>= 180` calendar days **and** `>= 30` LLM-scaled entries; otherwise returns `INCONCLUSIVE`. `KEEP` requires net Sharpe `>= quant + 0.2`, MaxDrawdown not worse, and rejected 5d mean return `<` approved 5d mean return. `REMOVE` requires both net return and net Sharpe lower than quant arm.
+  - Verdict Gate (`LlmVerdictEvaluator`): Requires `>= 180` calendar days **and** `>= 30` LLM-scaled entries; otherwise returns `INCONCLUSIVE`. `KEEP` requires net Sharpe `>= quant + 0.2`, MaxDrawdown not worse, and rejected 5d mean return `<` approved 5d mean return. `REMOVE` requires both net return and net Sharpe lower than quant arm. **Statistical caveat:** Passing `KEEP` at the 6-month / 30-entry threshold is **not** statistically conclusive; it only justifies continuing paper-trading research, **not** deploying real money.
 - **Secret hygiene:** API keys come exclusively from environment variables (`LLM_API_KEY`, `OPENAI_COMPATIBLE_API_KEY`, `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`) and are scrubbed via `SecretRedactor` (C#) and `redact_secrets` (Python), including any password embedded in `LLM_BASE_URL`.
 
 ### Pinned Tooling & Dependencies
@@ -84,11 +87,11 @@ dotnet test MultiAgentTrade.sln --no-build --verbosity minimal
 
 | Test Assembly | Passed | Failed | Skipped | Total | Duration |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `ResearchPlatform.Domain.Tests` | 132 | 0 | 0 | 132 | ~0.7 s |
-| `ResearchPlatform.Application.Tests` | 13 | 0 | 0 | 13 | 453 ms |
-| `ResearchPlatform.McpServer.Tests` | 2 | 0 | 0 | 2 | 4 s |
-| `ResearchPlatform.Infrastructure.Tests` | 43 | 0 | 0 | 43 | 1 m 30 s |
-| **Total `.NET`** | **190** | **0** | **0** | **190** | — |
+| `ResearchPlatform.Domain.Tests` | 132 | 0 | 0 | 132 | 178 ms |
+| `ResearchPlatform.Application.Tests` | 13 | 0 | 0 | 13 | 235 ms |
+| `ResearchPlatform.McpServer.Tests` | 2 | 0 | 0 | 2 | 2 s |
+| `ResearchPlatform.Infrastructure.Tests` | 45 | 0 | 0 | 45 | 43 s |
+| **Total `.NET`** | **192** | **0** | **0** | **192** | — |
 
 ### Full Python `pytest` Suites
 ```bash
@@ -99,9 +102,25 @@ python/.venv/bin/pytest python/xgboost_service/tests python/trading_agents_servi
 | --- | ---: | ---: | ---: |
 | `python/xgboost_service/tests/test_xgboost_service.py` | 5 | 0 | 5 |
 | `python/trading_agents_service/tests/test_trading_agents_service.py` | 10 | 0 | 10 |
-| **Total Python** | **15** | **0** | **15** (`15.61s`) |
+| **Total Python** | **15** | **0** | **15** (`7.05s`) |
 
 *(Note: `dotnet test` prints a benign VSTest notice regarding `VSTEST_ARTIFACTS_DIRECTORY` due to `Microsoft.NET.Test.Sdk 17.14.1` running on VSTest `18.0.2`; zero warnings/errors are emitted.)*
+
+### Verified Real-Data Backtest Results (`tiingo_eod`, 2016-01-01 to 2025-12-31)
+Executed on `12,064` Tiingo EOD daily bars (`3,016` per ETF: `SPY`, `TLT`, `GLD`, `EFA`; `2015-01-02` to `2026-12-30`; DST-aware US close `available_at`; `0` OHLCV violations; `0` unexpected missing weekdays; `IsSyntheticData = false`). Default strategy/risk/XGBoost parameters unchanged; `2,513` trading days / `3,649` calendar days. Compact manifests kept `data/research_platform.db` at **`8.0 MB`** (down from **`1.7 GB`** before compaction; `268–288 bytes` per manifest).
+
+| Arm | Assumed Cost (bps) | Net Return | Annualized Sharpe | Max Drawdown | Turnover | Trading Costs (USD) | Decision Runs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `A0_SPY` | 5 | `+299.57%` (`2.99572`) | `0.8619` | `33.70%` (`0.336999`) | `0.9995` | `$49.98` | `1` |
+| `A0_SPY` | 15 | `+299.17%` (`2.99173`) | `0.8614` | `33.70%` (`0.336999`) | `0.9985` | `$149.78` | `1` |
+| `A0_EW` | 5 | `+175.77%` (`1.757658`) | `1.0247` | `23.30%` (`0.232975`) | `0.9995` | `$49.98` | `1` |
+| `A0_EW` | 15 | `+175.67%` (`1.756716`) | `1.0239` | `23.29%` (`0.232903`) | `0.9985` | `$149.78` | `1` |
+| `A1` | 5 | `+69.28%` (`0.692814`) | `0.8761` | `9.09%` (`0.090878`) | `121.0534` | `$7,811.99` | `655` |
+| `A1` | 15 | `+49.99%` (`0.499934`) | `0.6817` | `10.45%` (`0.104517`) | `121.0662` | `$21,987.05` | `655` |
+| `A2` | 5 | `+23.18%` (`0.231785`) | `0.4092` | `10.94%` (`0.109358`) | `156.6122` | `$8,945.79` | `608` |
+| `A2` | 15 | `+5.33%` (`0.053262`) | `0.1222` | `12.45%` (`0.124474`) | `156.6372` | `$24,734.76` | `608` |
+
+**`A1` turnover finding (`121.05` total-return; `122.79` prior raw-price run):** Not a rebalance/stop bug. Over 10 years, `A1` executes `521` weekly Friday rebalances plus `134` mid-week stop-exit-only runs (`655` total; `153` mid-week stop exits: `EFA=38`, `GLD=40`, `SPY=39`, `TLT=36`). In the prior raw-price decomposition (`127.78` turnover), ~`89.9%` came from `entry_from_flat` (`62.86`) + `stop_exit` (`52.28`) due to the locked tight `2 * ATR(20)` stop resetting every week and triggering mid-week followed by Friday re-entry while 126d momentum stayed `LONG`; `signal_exit_to_flat` contributed `9.37` (`7.3%`), and weekly ATR-sizing/drift adjustments contributed only `3.27` (`2.6%`). *(These historical backtests are for research evaluation only and make no live trading claims.)*
 
 ---
 
@@ -110,8 +129,8 @@ python/.venv/bin/pytest python/xgboost_service/tests python/trading_agents_servi
 ### Needs User Action Before Live Forward Research
 1. **LLM Endpoint & API Credentials (currently stubbed when unconfigured):** No external paid LLM API calls were executed during build/test. When `LLM_BASE_URL` and `LLM_API_KEY` are unset under the default `openai_compatible` provider, `python/trading_agents_service/adapter.py` runs in a clearly labelled deterministic stub mode (`is_stub = true`, `endpoint_host = "stub"`, `model = "stub-no-api-key"`, `cost_usd = 0.0`).
    - Full `TradingAgentsGraph` routing (both `quick` and `deep` tiers), explicit `LLM_INPUT_USD_PER_1M` / `LLM_OUTPUT_USD_PER_1M` token cost tracking, remote missing-price fail-loud validation, secret redaction, `endpoint_host`/`model`/price ledger persistence, and `llm-smoke-test` (tool calling + `PortfolioDecision` structured output) are verified against fake loopback OpenAI-compatible servers in both Python and `.NET`. End-to-end execution against your real remote/local model remains unverified until you run `llm-smoke-test` against it.
-2. **Real Licensed Historical Market Data & Point-in-Time News CSVs:** Only small sample fixtures (`fixtures/market_bars.csv`, `fixtures/news_items.csv`) and synthetic test generators exist in the repo. You must supply licensed daily OHLCV/`adjusted_close` CSVs for `SPY`, `TLT`, `GLD`, and `EFA` and point-in-time news CSVs with accurate explicit-UTC `available_at` timestamps.
-3. **6-Month Forward Paper-Trading Horizon:** Evaluating the `TDD §10` LLM Verdict Gate requires `>= 180` calendar days **and** `>= 30` LLM-scaled entries of actual forward paper trading. Until that sample is collected, `compare_experiments` / `LlmVerdictEvaluator` correctly returns `INCONCLUSIVE`.
+2. **Historical Market Data (Resolved) vs. Point-in-Time News (Open):** Historical daily raw OHLCV + `adjClose` data (`SPY`, `TLT`, `GLD`, `EFA`, `2015-01-02` to `2026-12-30`, `12,064` bars) is now sourced from **Tiingo EOD REST API** (`source = tiingo_eod`, personal research use only). Point-in-time news CSVs with accurate explicit-UTC `available_at` timestamps remain open and must be supplied before live `A3`/`A4` forward evaluation.
+3. **6-Month Forward Paper-Trading Horizon:** Evaluating the `TDD §10` LLM Verdict Gate requires `>= 180` calendar days **and** `>= 30` LLM-scaled entries of actual forward paper trading. Until that sample is collected, `compare_experiments` / `LlmVerdictEvaluator` correctly returns `INCONCLUSIVE`. Even when `KEEP` is met at 6 months / 30 entries, it is **not** statistically conclusive — it only justifies continuing paper-trading research, **not** deploying real money.
 4. **Antigravity MCP Server Connection:** The workspace plugin config (`.agents/plugins/multi-agent-trade/mcp_config.json`) uses `--no-build` intentionally so MSBuild stdout never corrupts stdio JSON-RPC framing. Build once first, and for global registration across workspaces, add an absolute-path entry to `~/.gemini/config/mcp_config.json` (see Section 4).
 
 ### Known Non-Blocking Engineering Caveats (from Independent Verifiers)

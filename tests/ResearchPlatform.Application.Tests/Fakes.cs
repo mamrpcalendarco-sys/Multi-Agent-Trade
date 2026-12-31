@@ -86,6 +86,47 @@ internal sealed class FakePointInTimeDataRepository : IPointInTimeDataRepository
 
     public IReadOnlyList<MarketBarKey>? LastRequestedBarKeys { get; private set; }
     public IReadOnlyList<NewsItemKey>? LastRequestedNewsKeys { get; private set; }
+    public DateTimeOffset? LastWatermarkAsOfUtc { get; private set; }
+    public DateTimeOffset? LastWatermarkMaxIngestedAtUtc { get; private set; }
+    public IReadOnlyCollection<string>? LastWatermarkSymbols { get; private set; }
+
+    public Task<IReadOnlyList<MarketBar>> GetMarketBarsByWatermarkAsync(
+        DateTimeOffset asOfUtc,
+        DateTimeOffset? maxIngestedAtUtc = null,
+        IReadOnlyCollection<string>? symbols = null,
+        DateOnly? fromDate = null,
+        DateOnly? toDate = null,
+        CancellationToken ct = default)
+    {
+        LastWatermarkAsOfUtc = asOfUtc;
+        LastWatermarkMaxIngestedAtUtc = maxIngestedAtUtc;
+        LastWatermarkSymbols = symbols;
+
+        var query = BarsToReturn.Where(b => b.AvailableAtUtc <= asOfUtc);
+        if (maxIngestedAtUtc.HasValue)
+        {
+            query = query.Where(b => !b.IngestedAtUtc.HasValue || b.IngestedAtUtc.Value <= maxIngestedAtUtc.Value);
+        }
+
+        if (symbols is not null)
+        {
+            var symSet = symbols.Select(s => s.Trim().ToUpperInvariant()).ToHashSet(StringComparer.Ordinal);
+            query = query.Where(b => symSet.Contains(b.Symbol));
+        }
+
+        if (fromDate.HasValue)
+        {
+            query = query.Where(b => b.Date >= fromDate.Value);
+        }
+
+        if (toDate.HasValue)
+        {
+            query = query.Where(b => b.Date <= toDate.Value);
+        }
+
+        IReadOnlyList<MarketBar> matches = query.ToArray();
+        return Task.FromResult(matches);
+    }
 
     public Task<IReadOnlyList<MarketBar>> GetMarketBarsByKeysAsync(
         IReadOnlyList<MarketBarKey> keys,

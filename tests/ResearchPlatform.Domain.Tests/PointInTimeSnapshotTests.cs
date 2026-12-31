@@ -99,24 +99,30 @@ public sealed class PointInTimeSnapshotTests
     [Fact]
     public void SnapshotManifest_RoundTripsCanonicalJsonDeterministically()
     {
-        var b1 = CreateBar("MSFT", new DateOnly(2026, 1, 6), AsOfUtc.AddHours(-1), "src", close: 108m);
-        var b2 = CreateBar("AAPL", new DateOnly(2026, 1, 5), AsOfUtc.AddDays(-1), "src", close: 102m);
+        var ingested1 = AsOfUtc.AddMinutes(-10);
+        var ingested2 = AsOfUtc.AddMinutes(-5);
+        var b1 = CreateBar("MSFT", new DateOnly(2026, 1, 6), AsOfUtc.AddHours(-1), "src", close: 108m, ingestedAtUtc: ingested2);
+        var b2 = CreateBar("AAPL", new DateOnly(2026, 1, 5), AsOfUtc.AddDays(-1), "src", close: 102m, ingestedAtUtc: ingested1);
         var n1 = CreateNews("n-2", AsOfUtc.AddHours(-2), AsOfUtc.AddHours(-1), "Second");
         var n2 = CreateNews("n-1", AsOfUtc.AddHours(-3), AsOfUtc.AddHours(-2), "First");
 
-        var snapshot1 = new PointInTimeSnapshot(AsOfUtc, [b1, b2], [n1, n2]);
-        var snapshot2 = new PointInTimeSnapshot(AsOfUtc, [b2, b1], [n2, n1]);
+        var snapshot1 = new PointInTimeSnapshot(AsOfUtc, [b1, b2], [n1, n2], scopeSymbols: ["MSFT", "AAPL"]);
+        var snapshot2 = new PointInTimeSnapshot(AsOfUtc, [b2, b1], [n2, n1], scopeSymbols: ["aapl", "msft"]);
 
         var json1 = snapshot1.Manifest.ToCanonicalJson();
         var json2 = snapshot2.Manifest.ToCanonicalJson();
         Assert.Equal(json1, json2);
+        Assert.DoesNotContain("\"market_bars\"", json1, StringComparison.Ordinal);
+        Assert.Contains("\"max_bar_ingested_at\"", json1, StringComparison.Ordinal);
+        Assert.Contains("\"bar_count\":2", json1, StringComparison.Ordinal);
+        Assert.Contains("\"manifest_sha256\"", json1, StringComparison.Ordinal);
 
         var parsed = SnapshotManifest.FromJson(json1);
-        Assert.Equal(2, parsed.MarketBars.Count);
-        Assert.Equal("AAPL", parsed.MarketBars[0].Symbol);
-        Assert.Equal(b2.ContentHash, parsed.MarketBars[0].ContentHash);
-        Assert.Equal("MSFT", parsed.MarketBars[1].Symbol);
-        Assert.Equal(b1.ContentHash, parsed.MarketBars[1].ContentHash);
+        Assert.Equal(AsOfUtc, parsed.AsOfUtc);
+        Assert.Equal(ingested2, parsed.MaxBarIngestedAtUtc);
+        Assert.Equal(2, parsed.BarCount);
+        Assert.Equal(ContentHash.ComputeBarManifestHash(snapshot1.MarketBars), parsed.ManifestSha256);
+        Assert.Equal(["AAPL", "MSFT"], parsed.Symbols);
         Assert.Equal(2, parsed.NewsItems.Count);
         Assert.Equal("n-1", parsed.NewsItems[0].Id);
         Assert.Equal(n2.ContentHash, parsed.NewsItems[0].ContentHash);
@@ -129,19 +135,21 @@ public sealed class PointInTimeSnapshotTests
     public void SnapshotManifest_RejectsDuplicateKeysAndMalformedJson()
     {
         var validHash = ContentHash.ComputeSha256Hex("ok");
-        var barEntry = new MarketBarManifestEntry("SPY", new DateOnly(2026, 1, 6), "src", AsOfUtc, validHash);
         var newsEntry = new NewsItemManifestEntry("n-1", AsOfUtc, validHash);
 
-        Assert.Throws<ArgumentException>(() => new SnapshotManifest([barEntry, barEntry], []));
-        Assert.Throws<ArgumentException>(() => new SnapshotManifest([], [newsEntry, newsEntry]));
+        Assert.Throws<ArgumentException>(() => new SnapshotManifest(AsOfUtc, null, 0, validHash, [newsEntry, newsEntry]));
+        Assert.Throws<ArgumentOutOfRangeException>(() => new SnapshotManifest(AsOfUtc, null, -1, validHash, []));
+        Assert.Throws<ArgumentException>(() => new SnapshotManifest(AsOfUtc, null, 0, "bad-hash", []));
 
         Assert.Throws<FormatException>(() => SnapshotManifest.FromJson(""));
         Assert.Throws<FormatException>(() => SnapshotManifest.FromJson("not-json"));
         Assert.Throws<FormatException>(() => SnapshotManifest.FromJson("{}"));
         Assert.Throws<InvalidTimestampException>(() => SnapshotManifest.FromJson(
-            $$"""{"market_bars":[{"symbol":"SPY","date":"2026-01-06","source":"src","available_at":"2026-01-06T22:00:00","content_hash":"{{validHash}}"}],"news_items":[]}"""));
+            $$"""{"as_of":"2026-01-06T22:00:00","max_bar_ingested_at":null,"bar_count":0,"manifest_sha256":"{{validHash}}","news_items":[]}"""));
         Assert.Throws<ArgumentException>(() => SnapshotManifest.FromJson(
-            """{"market_bars":[],"news_items":[{"id":"n-1","available_at":"2026-01-06T22:00:00Z","content_hash":"bad"}]}"""));
+            """{"as_of":"2026-01-06T22:00:00Z","max_bar_ingested_at":null,"bar_count":0,"manifest_sha256":"bad","news_items":[]}"""));
+        Assert.Throws<ArgumentException>(() => SnapshotManifest.FromJson(
+            $$"""{"as_of":"2026-01-06T22:00:00Z","max_bar_ingested_at":null,"bar_count":0,"manifest_sha256":"{{validHash}}","news_items":[{"id":"n-1","available_at":"2026-01-06T22:00:00Z","content_hash":"bad"}]}"""));
     }
 
     private static MarketBar CreateBar(
@@ -149,8 +157,9 @@ public sealed class PointInTimeSnapshotTests
         DateOnly date,
         DateTimeOffset availableAtUtc,
         string source,
-        decimal close = 104m) =>
-        new(symbol, date, 100m, 110m, 95m, close, 1000, close, availableAtUtc, source);
+        decimal close = 104m,
+        DateTimeOffset? ingestedAtUtc = null) =>
+        new(symbol, date, 100m, 110m, 95m, close, 1000, close, availableAtUtc, source, ingestedAtUtc);
 
     private static NewsItem CreateNews(
         string id,

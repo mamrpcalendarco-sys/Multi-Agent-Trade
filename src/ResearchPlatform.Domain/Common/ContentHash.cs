@@ -16,6 +16,7 @@ public static class ContentHash
     private const string MarketBarDomainTag = "MarketBar:v1";
     private const string NewsItemDomainTag = "NewsItem:v1";
     private const string SnapshotDomainTag = "PointInTimeSnapshot:v1";
+    private const string MarketBarManifestDomainTag = "MarketBarManifest:v1";
     private const string DecimalCanonicalFormat = "0.#############################";
 
     /// <summary>
@@ -131,6 +132,30 @@ public static class ContentHash
         WriteString(writer, title.Trim());
         WriteString(writer, content.Trim());
         WriteNullableString(writer, normalizedUrl);
+
+        return ComputeSha256Hex(writer.WrittenSpan);
+    }
+
+    /// <summary>
+    /// Computes the canonical SHA-256 digest over a deterministically ordered sequence of
+    /// <see cref="MarketBar"/> keys and content hashes for compact watermark manifest verification.
+    /// </summary>
+    public static string ComputeBarManifestHash(IReadOnlyList<MarketBar> sortedBars)
+    {
+        ArgumentNullException.ThrowIfNull(sortedBars);
+
+        var writer = new ArrayBufferWriter<byte>(256);
+        WriteString(writer, MarketBarManifestDomainTag);
+        WriteInt32(writer, sortedBars.Count);
+        foreach (var bar in sortedBars)
+        {
+            ArgumentNullException.ThrowIfNull(bar);
+            WriteString(writer, bar.Symbol);
+            WriteString(writer, bar.Date.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture));
+            WriteString(writer, bar.Source);
+            WriteString(writer, UtcTimestamp.FormatCanonicalUtc(bar.AvailableAtUtc));
+            WriteString(writer, bar.ContentHash);
+        }
 
         return ComputeSha256Hex(writer.WrittenSpan);
     }
