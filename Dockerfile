@@ -51,6 +51,8 @@ RUN python3 -m venv /app/python/.venv \
 # Copy Python service scripts and sample CSV fixtures.
 COPY python/xgboost_service/*.py python/xgboost_service/
 COPY python/trading_agents_service/*.py python/trading_agents_service/
+COPY python/ingestion_service/*.py python/ingestion_service/
+COPY scripts/ scripts/
 COPY fixtures/ fixtures/
 
 # Copy published .NET CLI and stdio MCP server binaries.
@@ -62,6 +64,7 @@ RUN mkdir -p /data
 
 ENV RESEARCH_REPO_ROOT=/app \
     RESEARCH_DB_PATH=/data/research_platform.db \
+    RESEARCH_CLI_DLL=/app/cli/ResearchPlatform.Cli.dll \
     DOTNET_NOLOGO=1 \
     DOTNET_CLI_TELEMETRY_OPTOUT=1
 
