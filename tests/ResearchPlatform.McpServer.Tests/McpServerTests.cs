@@ -1,4 +1,9 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using ModelContextProtocol.Client;
@@ -150,6 +155,178 @@ public sealed class McpServerTests
             if (File.Exists(dbPath + "-wal")) File.Delete(dbPath + "-wal");
             if (File.Exists(dbPath + "-shm")) File.Delete(dbPath + "-shm");
         }
+    }
+
+    [Fact]
+    public async Task McpServer_HttpMode_FailsLoudlyOnStartupWhenAuthTokenMissing()
+    {
+        var serverDll = typeof(ResearchMcpTools).Assembly.Location;
+        var psi = new ProcessStartInfo
+        {
+            FileName = "dotnet",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        psi.ArgumentList.Add(serverDll);
+        psi.ArgumentList.Add("--transport");
+        psi.ArgumentList.Add("http");
+        psi.Environment["MCP_AUTH_TOKEN"] = "";
+        psi.Environment["PORT"] = GetFreePort().ToString();
+
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start MCP server.");
+        var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+        var stderrTask = proc.StandardError.ReadToEndAsync();
+        await proc.WaitForExitAsync();
+        _ = await stdoutTask;
+        var stderr = await stderrTask;
+
+        Assert.Equal(1, proc.ExitCode);
+        Assert.Contains("MCP_AUTH_TOKEN", stderr, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task McpServer_StreamableHttp_HealthUnauthenticated_AuthRequiredOnMcp_AndListsSixTools()
+    {
+        const string authToken = "test-bearer-token-12345";
+        var dbPath = Path.Combine(Path.GetTempPath(), $"mat_mcp_http_test_{Guid.NewGuid():N}.db");
+        var port = GetFreePort();
+        var baseUrl = $"http://127.0.0.1:{port}";
+        var serverDll = typeof(ResearchMcpTools).Assembly.Location;
+
+        var psi = new ProcessStartInfo
+        {
+            FileName = "dotnet",
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true
+        };
+        psi.ArgumentList.Add(serverDll);
+        psi.ArgumentList.Add("--transport");
+        psi.ArgumentList.Add("http");
+        psi.Environment["PORT"] = port.ToString();
+        psi.Environment["RESEARCH_DB_PATH"] = dbPath;
+        psi.Environment["MCP_AUTH_TOKEN"] = authToken;
+        psi.Environment["LLM_BASE_URL"] = "";
+        psi.Environment["LLM_API_KEY"] = "";
+        psi.Environment["OPENAI_API_KEY"] = "";
+        psi.Environment["ANTHROPIC_API_KEY"] = "";
+        psi.Environment["GOOGLE_API_KEY"] = "";
+
+        using var proc = Process.Start(psi) ?? throw new InvalidOperationException("Failed to start HTTP MCP server.");
+        using var http = new HttpClient { Timeout = TimeSpan.FromSeconds(10) };
+
+        try
+        {
+            // 1. Poll unauthenticated /health until 200 OK.
+            HttpResponseMessage? healthResp = null;
+            var deadline = DateTimeOffset.UtcNow.AddSeconds(15);
+            while (DateTimeOffset.UtcNow < deadline)
+            {
+                if (proc.HasExited)
+                {
+                    var err = await proc.StandardError.ReadToEndAsync();
+                    Assert.Fail($"HTTP MCP server exited prematurely (code {proc.ExitCode}): {err}");
+                }
+
+                try
+                {
+                    healthResp = await http.GetAsync($"{baseUrl}/health");
+                    if (healthResp.StatusCode == HttpStatusCode.OK)
+                    {
+                        break;
+                    }
+                }
+                catch (HttpRequestException)
+                {
+                    // Server still starting up.
+                }
+
+                await Task.Delay(150);
+            }
+
+            Assert.NotNull(healthResp);
+            Assert.Equal(HttpStatusCode.OK, healthResp!.StatusCode);
+            var healthBody = await healthResp.Content.ReadAsStringAsync();
+            Assert.Contains("\"status\":\"ok\"", healthBody, StringComparison.Ordinal);
+            Assert.Contains("SIMULATED_PAPER_TRADING_ONLY", healthBody, StringComparison.Ordinal);
+
+            // 2. /mcp MUST reject missing Bearer token with 401.
+            using (var unauthReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/mcp")
+            {
+                Content = new StringContent("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", Encoding.UTF8, "application/json")
+            })
+            {
+                var unauthResp = await http.SendAsync(unauthReq);
+                Assert.Equal(HttpStatusCode.Unauthorized, unauthResp.StatusCode);
+            }
+
+            // 3. /mcp MUST reject wrong Bearer token with 401.
+            using (var badAuthReq = new HttpRequestMessage(HttpMethod.Post, $"{baseUrl}/mcp")
+            {
+                Content = new StringContent("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}", Encoding.UTF8, "application/json")
+            })
+            {
+                badAuthReq.Headers.Authorization = new AuthenticationHeaderValue("Bearer", "wrong-token");
+                var badAuthResp = await http.SendAsync(badAuthReq);
+                Assert.Equal(HttpStatusCode.Unauthorized, badAuthResp.StatusCode);
+            }
+
+            // 4. Authenticated official MCP Streamable HTTP client lists exact 6 tools and invokes get_portfolio.
+            var transport = new HttpClientTransport(new HttpClientTransportOptions
+            {
+                Name = "MultiAgentTradeHttpTest",
+                Endpoint = new Uri($"{baseUrl}/mcp"),
+                AdditionalHeaders = new Dictionary<string, string>
+                {
+                    ["Authorization"] = $"Bearer {authToken}"
+                }
+            });
+
+            await using var client = await McpClient.CreateAsync(transport);
+            var tools = await client.ListToolsAsync();
+            Assert.Equal(ExpectedTools, tools.Select(t => t.Name).OrderBy(n => n, StringComparer.Ordinal).ToArray());
+
+            var portfolioRes = await client.CallToolAsync("get_portfolio");
+            Assert.Contains("SIMULATED_PAPER_TRADING_ONLY", ExtractText(portfolioRes), StringComparison.Ordinal);
+
+            // 5. Verify SQLite file is in WAL mode for safe concurrent read + daily write.
+            var connStr = new SqliteConnectionStringBuilder { DataSource = dbPath, Pooling = false }.ToString();
+            await using var conn = await new SqliteConnectionFactory(connStr).CreateOpenConnectionAsync();
+            await using var cmd = conn.CreateCommand();
+            cmd.CommandText = "PRAGMA journal_mode;";
+            var journalMode = Convert.ToString(await cmd.ExecuteScalarAsync());
+            Assert.Equal("wal", journalMode, ignoreCase: true);
+        }
+        finally
+        {
+            try
+            {
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: true);
+                    await proc.WaitForExitAsync();
+                }
+            }
+            catch
+            {
+                // ignore cleanup errors
+            }
+
+            SqliteConnection.ClearAllPools();
+            if (File.Exists(dbPath)) File.Delete(dbPath);
+            if (File.Exists(dbPath + "-wal")) File.Delete(dbPath + "-wal");
+            if (File.Exists(dbPath + "-shm")) File.Delete(dbPath + "-shm");
+        }
+    }
+
+    private static int GetFreePort()
+    {
+        using var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        return ((IPEndPoint)listener.LocalEndpoint).Port;
     }
 
     private static string ExtractText(CallToolResult result)
